@@ -1,6 +1,6 @@
 /*
  * Voice command test (ESP-SR MultiNet, offline) - ESP32-S3 + INMP441
- * Arduino IDE, ESP32 Arduino core 3.x (Espressif "esp32" package 3.0.0 ... 3.3.x)
+ * Arduino IDE, ESP32 Arduino core 3.x or newer (auto-detects the ESP_SR API version)
  *
  * NO motors, NO screen: it only prints the recognised command to Serial (115200).
  *
@@ -39,29 +39,39 @@
 enum VoiceId { V_FWD, V_BACK, V_LEFT, V_RIGHT, V_STOP, V_FASTER, V_SLOWER };
 static const char *VOICE_NAMES[] = {"FORWARD", "BACKWARD", "LEFT", "RIGHT", "STOP", "FASTER", "SLOWER"};
 
-// {id, text, phonemes}. Phonemes use Espressif's MultiNet alphabet (same mapping as
-// Espressif's gen_sr_commands.py / multinet_g2p.py, from the CMU dictionary).
+// Older cores (3.0 - 3.3.x): sr_cmd_t = {id, text, phonemes}, phonemes in Espressif's
+//   MultiNet alphabet (same mapping as Espressif's gen_sr_commands.py, CMU dictionary).
+// Newer cores: sr_cmd_t = {id, text}, the library converts the text itself.
+// SR_CMD_PHONEME_LEN_MAX only exists in the old version, so we pick automatically.
+#ifdef SR_CMD_PHONEME_LEN_MAX
+#define CMD(id, text, ph) {id, text, ph}
+#define SR_OLD_API 1
+#else
+#define CMD(id, text, ph) {id, text}
+#define SR_OLD_API 0
+#endif
+
 // Several phrases can map to the same id.
 static const sr_cmd_t srCommands[] = {
-  {V_FWD,    "forward",      "FeRWkD"},
-  {V_FWD,    "go forward",   "Gb FeRWkD"},
-  {V_FWD,    "move forward", "MoV FeRWkD"},
-  {V_BACK,   "backward",     "BaKWkD"},
-  {V_BACK,   "go back",      "Gb BaK"},
-  {V_BACK,   "reverse",      "RgVkS"},
-  {V_LEFT,   "left",         "LfFT"},
-  {V_LEFT,   "turn left",    "TkN LfFT"},
-  {V_LEFT,   "go left",      "Gb LfFT"},
-  {V_RIGHT,  "right",        "RiT"},
-  {V_RIGHT,  "turn right",   "TkN RiT"},
-  {V_RIGHT,  "go right",     "Gb RiT"},
-  {V_STOP,   "stop",         "STnP"},
-  {V_STOP,   "stop now",     "STnP Nt"},
-  {V_STOP,   "halt",         "heLT"},
-  {V_FASTER, "faster",       "FaSTk"},
-  {V_FASTER, "speed up",     "SPmD cP"},
-  {V_SLOWER, "slower",       "SLbk"},
-  {V_SLOWER, "slow down",    "SLb DtN"},
+  CMD(V_FWD, "forward", "FeRWkD"),
+  CMD(V_FWD, "go forward", "Gb FeRWkD"),
+  CMD(V_FWD, "move forward", "MoV FeRWkD"),
+  CMD(V_BACK, "backward", "BaKWkD"),
+  CMD(V_BACK, "go back", "Gb BaK"),
+  CMD(V_BACK, "reverse", "RgVkS"),
+  CMD(V_LEFT, "left", "LfFT"),
+  CMD(V_LEFT, "turn left", "TkN LfFT"),
+  CMD(V_LEFT, "go left", "Gb LfFT"),
+  CMD(V_RIGHT, "right", "RiT"),
+  CMD(V_RIGHT, "turn right", "TkN RiT"),
+  CMD(V_RIGHT, "go right", "Gb RiT"),
+  CMD(V_STOP, "stop", "STnP"),
+  CMD(V_STOP, "stop now", "STnP Nt"),
+  CMD(V_STOP, "halt", "heLT"),
+  CMD(V_FASTER, "faster", "FaSTk"),
+  CMD(V_FASTER, "speed up", "SPmD cP"),
+  CMD(V_SLOWER, "slower", "SLbk"),
+  CMD(V_SLOWER, "slow down", "SLb DtN"),
 };
 static const int N_CMDS = sizeof(srCommands) / sizeof(srCommands[0]);
 
@@ -169,9 +179,11 @@ void setup() {
 
   // ---- speech recognition
   sr_mode_t startMode = USE_WAKEWORD ? SR_MODE_WAKEWORD : SR_MODE_COMMAND;
-#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 1)
-  // newer cores take an input format; the library always feeds 3 channels,
-  // our mic is channel 0, the other two are unused
+#if !SR_OLD_API
+  // newest cores: 1 microphone channel
+  esp_err_t err = sr_start(micFill, NULL, SR_CHANNELS_MONO, startMode, "M", srCommands, N_CMDS, onSrEvent, NULL);
+#elif ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 1)
+  // 3.3.x: the library always feeds 3 channels, our mic is channel 0, the others unused
   esp_err_t err = sr_start(micFill, NULL, SR_CHANNELS_MONO, startMode, "MNN", srCommands, N_CMDS, onSrEvent, NULL);
 #else
   esp_err_t err = sr_start(micFill, NULL, SR_CHANNELS_MONO, startMode, srCommands, N_CMDS, onSrEvent, NULL);
