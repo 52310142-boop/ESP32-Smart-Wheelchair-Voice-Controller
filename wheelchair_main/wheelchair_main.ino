@@ -51,6 +51,7 @@
                              // then paste them in CAL_DATA below and set this to 0
 #define BUZZER_PASSIVE 1     // 1 = passive buzzer (PWM tone), 0 = active buzzer (on/off)
 #define GPS_DEBUG      1     // 1 = print GPS status to Serial Monitor (115200) every 3 s
+#define US_DEBUG       1     // 1 = print ultrasonic readings to Serial every 0.5 s (for wiring checks)
 #define MIC_SHIFT      4     // mic gain: smaller = LOUDER (4 = x16, tested OK). 5 if it clips a lot
 #define ENABLE_WIFI    1     // 1 = Wi-Fi status web server for the caregiver app
 
@@ -140,8 +141,8 @@ struct GpsData {
 struct Echo {
   volatile uint32_t t0 = 0;
   volatile uint32_t dur = 0;
-  volatile bool armed = false;
-  volatile bool done = false;
+  volatile bool rose = false;     // echo pulse started  (sensor answered)
+  volatile bool done = false;     // echo pulse finished (distance measured)
 };
 
 // ---------------------------------------------------------------- display config (LovyanGFX)
@@ -217,6 +218,8 @@ volatile bool     gFrontClose = false;
 volatile bool     gRearClose = false;
 volatile float    gDistF = DIST_NONE;
 volatile float    gDistR = DIST_NONE;
+volatile bool     gFrontFault = false;       // sensor not answering (wire loose / no power)
+volatile bool     gRearFault = false;
 volatile int      gSpeed = SPEED_DEFAULT;
 const char* volatile gVoiceText = "-";       // last voice command heard
 volatile bool     gVoiceAwake = false;       // true = listening for commands (after "Hi ESP")
@@ -390,41 +393,114 @@ void motorTask(void *) {
 }
 
 // ================================================================ ULTRASONIC
+// Each sensor is pinged every ~80 ms (front, rear, front, ...). HC-SR04 needs >= 60 ms
+// between pings and holds ECHO high up to ~38 ms when nothing is in range, so we wait
+// up to 40 ms for the echo to finish before pinging the other sensor.
+//
+// Three kinds of result:
+//   US_OK       echo measured -> distance in cm
+//   US_FAR      sensor answered but nothing within 400 cm
+//   US_NOREPLY  ECHO never went high -> wire loose / no 5V / sensor dead
+// A median of the last 3 readings removes single wrong values. 5 NOREPLY in a row =
+// SENSOR ERROR, which blocks motion in that direction (fail-safe) until it answers again.
+
+enum UsResult : uint8_t { US_OK, US_FAR, US_NOREPLY };
+
 void IRAM_ATTR isrFront() {
-  if (digitalRead(PIN_F_ECHO)) { echoF.t0 = micros(); echoF.armed = true; }
-  else if (echoF.armed)        { echoF.dur = micros() - echoF.t0; echoF.armed = false; echoF.done = true; }
+  if (digitalRead(PIN_F_ECHO)) { echoF.t0 = micros(); echoF.rose = true; }
+  else if (echoF.rose && !echoF.done) { echoF.dur = micros() - echoF.t0; echoF.done = true; }
 }
 void IRAM_ATTR isrRear() {
-  if (digitalRead(PIN_R_ECHO)) { echoR.t0 = micros(); echoR.armed = true; }
-  else if (echoR.armed)        { echoR.dur = micros() - echoR.t0; echoR.armed = false; echoR.done = true; }
+  if (digitalRead(PIN_R_ECHO)) { echoR.t0 = micros(); echoR.rose = true; }
+  else if (echoR.rose && !echoR.done) { echoR.dur = micros() - echoR.t0; echoR.done = true; }
 }
 
-static float measure(int trig, Echo &e) {
+static UsResult measure(int trig, int echoPin, Echo &e, float &cm) {
+  // sensor still busy with the previous ping? give it up to 30 ms to finish
+  for (int i = 0; i < 30 && digitalRead(echoPin); i++) vTaskDelay(pdMS_TO_TICKS(1));
+
+  e.rose = false;
   e.done = false;
-  e.armed = false;
-  digitalWrite(trig, LOW);  delayMicroseconds(2);
-  digitalWrite(trig, HIGH); delayMicroseconds(10);
+  digitalWrite(trig, LOW);  delayMicroseconds(4);
+  digitalWrite(trig, HIGH); delayMicroseconds(12);
   digitalWrite(trig, LOW);
-  vTaskDelay(pdMS_TO_TICKS(25));                 // non-blocking wait, echo timed by interrupt
-  if (e.done) {
-    uint32_t d = e.dur;
-    if (d >= 116 && d <= 23200) return d / 58.0f; // 2 cm .. 400 cm
+
+  uint32_t start = millis();
+  while (!e.done && millis() - start < 40) vTaskDelay(pdMS_TO_TICKS(2));
+
+  if (!e.rose) return US_NOREPLY;                // sensor never answered
+  if (!e.done) return US_FAR;                    // still waiting = no echo = nothing in range
+  uint32_t d = e.dur;
+  if (d > 23200) return US_FAR;                  // > 400 cm
+  cm = (d < 116) ? 2.0f : d / 58.0f;             // < 2 cm counts as 2 cm (very close!)
+  return US_OK;
+}
+
+struct UsFilter {
+  float hist[3] = {DIST_NONE, DIST_NONE, DIST_NONE};
+  uint8_t idx = 0;
+  uint8_t farCnt = 0, failCnt = 0, okCnt = 0;
+  bool close = false, fault = false;
+  float dist = DIST_NONE;
+  UsResult last = US_FAR;
+};
+
+static float median3(float a, float b, float c) {
+  if (a > b) { float t = a; a = b; b = t; }
+  if (b > c) { b = c; }
+  return (a > b) ? a : b;
+}
+
+static void usUpdate(UsFilter &u, UsResult r, float cm) {
+  u.last = r;
+  if (r == US_NOREPLY) {
+    u.okCnt = 0;
+    if (u.failCnt < 255) u.failCnt++;
+    if (u.failCnt >= 5) u.fault = true;          // ~0.4 s without any answer
+    return;                                      // keep the last good distance
   }
-  return DIST_NONE;
+  u.failCnt = 0;
+  if (u.okCnt < 255) u.okCnt++;
+  if (u.fault && u.okCnt >= 3) u.fault = false;  // answering again
+
+  u.hist[u.idx] = (r == US_OK) ? cm : DIST_NONE;
+  u.idx = (u.idx + 1) % 3;
+  u.dist = median3(u.hist[0], u.hist[1], u.hist[2]);
+
+  if (u.dist < STOP_CM) {                        // 2 of the last 3 readings are close
+    u.close = true;
+    u.farCnt = 0;
+  } else if (u.dist >= STOP_CM + HYST_CM) {      // clear only after 3 clear readings in a row
+    if (u.farCnt < 255) u.farCnt++;
+    if (u.farCnt >= 3) u.close = false;
+  } else {
+    u.farCnt = 0;                                // inside the hysteresis band: keep state
+  }
 }
 
 void ultrasonicTask(void *) {
-  uint8_t fCnt = 0, rCnt = 0;
+  UsFilter uf, ur;
+  uint32_t lastDbg = 0;
   for (;;) {
-    float f = measure(PIN_F_TRIG, echoF);
-    gDistF = f;
-    if (f < STOP_CM) { if (fCnt < 2) fCnt++; if (fCnt >= 2) gFrontClose = true; }
-    else { fCnt = 0; if (f >= STOP_CM + HYST_CM) gFrontClose = false; }
+    float cm = DIST_NONE;
+    UsResult r = measure(PIN_F_TRIG, PIN_F_ECHO, echoF, cm);
+    usUpdate(uf, r, cm);
+    gDistF = uf.dist;  gFrontFault = uf.fault;  gFrontClose = uf.close || uf.fault;   // fault = fail-safe
 
-    float r = measure(PIN_R_TRIG, echoR);
-    gDistR = r;
-    if (r < STOP_CM) { if (rCnt < 2) rCnt++; if (rCnt >= 2) gRearClose = true; }
-    else { rCnt = 0; if (r >= STOP_CM + HYST_CM) gRearClose = false; }
+    cm = DIST_NONE;
+    r = measure(PIN_R_TRIG, PIN_R_ECHO, echoR, cm);
+    usUpdate(ur, r, cm);
+    gDistR = ur.dist;  gRearFault = ur.fault;  gRearClose = ur.close || ur.fault;
+
+#if US_DEBUG
+    if (millis() - lastDbg >= 500) {
+      lastDbg = millis();
+      static const char *rn[] = {"ok", "far", "NO REPLY"};
+      Serial.printf("[US] front: %-8s %5.0f cm %s%s | rear: %-8s %5.0f cm %s%s\n",
+                    rn[uf.last], uf.dist >= 400 ? -1.0f : uf.dist, uf.close ? "CLOSE" : "", uf.fault ? " ERROR" : "",
+                    rn[ur.last], ur.dist >= 400 ? -1.0f : ur.dist, ur.close ? "CLOSE" : "", ur.fault ? " ERROR" : "");
+    }
+#endif
   }
 }
 
@@ -526,19 +602,21 @@ static void txt(int y, const lgfx::IFont *f, uint16_t fg, uint16_t bg, const cha
   tft.drawString(s, 4, y);
 }
 
-static void fmtDist(char *out, size_t n, float d) {
-  if (d >= 400.0f) snprintf(out, n, ">400");
+static void fmtDist(char *out, size_t n, float d, bool fault) {
+  if (fault)            snprintf(out, n, "ERR");
+  else if (d >= 400.0f) snprintf(out, n, ">400");
   else             snprintf(out, n, "%d", (int)d);
 }
 
 static void drawTelemetry() {
   static const char *names[] = {"STOPPED", "FORWARD", "BACKWARD", "TURN LEFT", "TURN RIGHT"};
   Motion m = gMotion;
-  bool es = gEstop, fc = gFrontClose, rc = gRearClose;
+  bool es = gEstop, fc = gFrontClose, rc = gRearClose, sf = gFrontFault || gRearFault;
   char b[64], f[8], r[8];
 
   const char *st; uint16_t fg = C_WHITE, bg = C_BLACK;
   if (es)            { st = "EMERGENCY STOP"; bg = C_RED; }
+  else if (sf)       { st = gFrontFault ? "F-SENSOR ERROR" : "R-SENSOR ERROR"; bg = C_ORANGE; fg = C_BLACK; }
   else if (fc || rc) { st = (m == M_STOP) ? "OBSTACLE < 40cm" : names[m]; bg = C_ORANGE; fg = C_BLACK; }
   else               { st = names[m]; bg = (m == M_STOP) ? C_BLACK : C_DGREEN; fg = (m == M_STOP) ? C_YELLOW : C_WHITE; }
   tft.setFont(&fonts::Font4);                      // title, left part of the top line
@@ -559,8 +637,8 @@ static void drawTelemetry() {
   tft.setTextPadding(0);
   tft.drawString(wTxt[ws], 243, 13);
 
-  fmtDist(f, sizeof f, gDistF);
-  fmtDist(r, sizeof r, gDistR);
+  fmtDist(f, sizeof f, gDistF, gFrontFault);
+  fmtDist(r, sizeof r, gDistR, gRearFault);
   snprintf(b, sizeof b, "F:%s R:%s cm", f, r);
   tft.setFont(&fonts::Font2);
   tft.setTextColor((fc || rc) ? C_ORANGE : C_CYAN, C_BLACK);
@@ -834,6 +912,7 @@ static void handleStatus() {
   snprintf(j, sizeof j,
     "{\"motion\":\"%s\",\"speed\":%d,\"estop\":%s,"
     "\"front_cm\":%d,\"rear_cm\":%d,\"obstacle_front\":%s,\"obstacle_rear\":%s,"
+    "\"front_sensor_ok\":%s,\"rear_sensor_ok\":%s,"
     "\"voice_ok\":%s,\"voice_listening\":%s,\"last_voice\":\"%s\","
     "\"gps_alive\":%s,\"gps_fix\":%s,\"lat\":%.6f,\"lon\":%.6f,\"sats\":%lu,\"kmh\":%.1f,"
     "\"map\":\"https://maps.google.com/?q=%.6f,%.6f\","
@@ -841,6 +920,7 @@ static void handleStatus() {
     motionName(gMotion), (int)gSpeed, gEstop ? "true" : "false",
     df >= 400 ? -1 : (int)df, dr >= 400 ? -1 : (int)dr,
     gFrontClose ? "true" : "false", gRearClose ? "true" : "false",
+    gFrontFault ? "false" : "true", gRearFault ? "false" : "true",
     gVoiceOk ? "true" : "false", gVoiceAwake ? "true" : "false", (const char *)gVoiceText,
     g.alive ? "true" : "false", g.fix ? "true" : "false", g.lat, g.lon, (unsigned long)g.sats, g.kmh,
     g.lat, g.lon,
