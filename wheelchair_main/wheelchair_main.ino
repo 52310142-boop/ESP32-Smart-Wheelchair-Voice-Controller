@@ -25,7 +25,9 @@
  *   1. Tries to join WIFI_SSID (your phone hotspot or home router) for 15 s.
  *   2. If that fails it makes its own network "Wheelchair-ESP32" (password wheelchair123),
  *      IP 192.168.4.1.
- *   The IP is shown on the TFT (top right, under the title) and in the Serial Monitor.
+ *   TFT top right: green "WiFi ON" = connected, yellow "WiFi ..." = connecting,
+ *   red "WiFi LOST"/"WiFi OFF", cyan "WiFi AP" = own network. The IP is on the line below.
+ *   The IP is also printed in the Serial Monitor.
  *   Open  http://<IP>/        in the phone browser  -> live status page
  *         http://<IP>/status  from the mobile app    -> JSON data
  *   Losing Wi-Fi changes nothing for driving or safety.
@@ -219,7 +221,10 @@ volatile int      gSpeed = SPEED_DEFAULT;
 const char* volatile gVoiceText = "-";       // last voice command heard
 volatile bool     gVoiceAwake = false;       // true = listening for commands (after "Hi ESP")
 volatile bool     gVoiceOk = false;          // true = speech recognition started
-char              gIpText[24] = "WiFi off";  // shown on the TFT
+// Wi-Fi state shown at the top right of the TFT
+enum WifiState : uint8_t { WS_OFF, WS_CONNECTING, WS_CONNECTED, WS_LOST, WS_AP };
+volatile WifiState gWifi = WS_OFF;
+char              gIpText[24] = "no network"; // IP shown under the Wi-Fi state
 
 volatile bool     gAlarm = false;
 volatile uint32_t gBeepUntil = 0;
@@ -536,7 +541,23 @@ static void drawTelemetry() {
   if (es)            { st = "EMERGENCY STOP"; bg = C_RED; }
   else if (fc || rc) { st = (m == M_STOP) ? "OBSTACLE < 40cm" : names[m]; bg = C_ORANGE; fg = C_BLACK; }
   else               { st = names[m]; bg = (m == M_STOP) ? C_BLACK : C_DGREEN; fg = (m == M_STOP) ? C_YELLOW : C_WHITE; }
-  txt(0, &fonts::Font4, fg, bg, st);
+  tft.setFont(&fonts::Font4);                      // title, left part of the top line
+  tft.setTextColor(fg, bg);
+  tft.setTextDatum(lgfx::top_left);
+  tft.setTextPadding(220);
+  tft.drawString(st, 4, 0);
+
+  // Wi-Fi state, top right:  green ON / yellow connecting / red OFF or LOST / cyan own network
+  static const char *wTxt[] = {"WiFi OFF", "WiFi ...", "WiFi ON", "WiFi LOST", "WiFi AP"};
+  static const uint16_t wCol[] = {C_RED, C_YELLOW, C_GREEN, C_RED, C_CYAN};
+  WifiState ws = gWifi;
+  tft.fillRect(226, 0, 94, 28, C_BLACK);
+  tft.fillCircle(234, 13, 5, wCol[ws]);
+  tft.setFont(&fonts::Font2);
+  tft.setTextColor(wCol[ws], C_BLACK);
+  tft.setTextDatum(lgfx::middle_left);
+  tft.setTextPadding(0);
+  tft.drawString(wTxt[ws], 243, 13);
 
   fmtDist(f, sizeof f, gDistF);
   fmtDist(r, sizeof r, gDistR);
@@ -546,7 +567,7 @@ static void drawTelemetry() {
   tft.setTextDatum(lgfx::top_left);
   tft.setTextPadding(140);
   tft.drawString(b, 4, 30);
-  tft.setTextColor(C_WHITE, C_BLACK);                        // Wi-Fi IP on the right
+  tft.setTextColor(ws == WS_CONNECTED || ws == WS_AP ? C_WHITE : C_RED, C_BLACK);  // IP on the right
   tft.setTextDatum(lgfx::top_right);
   tft.setTextPadding(170);
   tft.drawString(gIpText, 316, 30);
@@ -850,7 +871,8 @@ void netTask(void *) {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
-  snprintf(gIpText, sizeof gIpText, "WiFi connecting");
+  gWifi = WS_CONNECTING;
+  snprintf(gIpText, sizeof gIpText, "connecting...");
   Serial.printf("[WIFI] connecting to \"%s\"...\n", WIFI_SSID);
 
   uint32_t t0 = millis();
@@ -861,11 +883,13 @@ void netTask(void *) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_AP);
     WiFi.softAP(AP_SSID, AP_PASS);
-    setIp("AP ", WiFi.softAPIP());
+    setIp("", WiFi.softAPIP());
+    gWifi = WS_AP;
     Serial.printf("[WIFI] \"%s\" not found. Own network: \"%s\" password \"%s\"\n", WIFI_SSID, AP_SSID, AP_PASS);
     Serial.printf("[WIFI] connect the phone to it, then open http://%s/\n", WiFi.softAPIP().toString().c_str());
   } else {
     setIp("", WiFi.localIP());
+    gWifi = WS_CONNECTED;
     Serial.printf("[WIFI] connected, IP = %s   open http://%s/\n",
                   WiFi.localIP().toString().c_str(), WiFi.localIP().toString().c_str());
   }
@@ -880,8 +904,8 @@ void netTask(void *) {
     server.handleClient();
     if (!apMode) {                                // keep the IP on screen up to date
       bool c = (WiFi.status() == WL_CONNECTED);
-      if (c && !wasConnected) { setIp("", WiFi.localIP()); Serial.printf("[WIFI] reconnected, IP = %s\n", WiFi.localIP().toString().c_str()); }
-      if (!c && wasConnected) { snprintf(gIpText, sizeof gIpText, "WiFi lost"); Serial.println("[WIFI] connection lost, retrying"); }
+      if (c && !wasConnected) { setIp("", WiFi.localIP()); gWifi = WS_CONNECTED; Serial.printf("[WIFI] reconnected, IP = %s\n", WiFi.localIP().toString().c_str()); }
+      if (!c && wasConnected) { snprintf(gIpText, sizeof gIpText, "no network"); gWifi = WS_LOST; Serial.println("[WIFI] connection lost, retrying"); }
       wasConnected = c;
     }
     vTaskDelay(pdMS_TO_TICKS(5));
