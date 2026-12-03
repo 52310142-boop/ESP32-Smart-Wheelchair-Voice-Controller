@@ -24,6 +24,31 @@
 #include "ESP_I2S.h"
 #include "ESP_SR.h"
 #include "esp_partition.h"
+#include "esp_system.h"
+
+// Print through stdout (same path the ESP-SR library uses) and flush immediately,
+// so messages are not lost if the chip resets right after.
+#define LOG(...)   do { printf(__VA_ARGS__); fflush(stdout); } while (0)
+#define LOGLN(str) LOG("%s\n", str)
+
+// Survives a crash/watchdog reset (not a power-on), so we can count reboots.
+RTC_NOINIT_ATTR static uint32_t bootCount;
+
+static const char *resetReasonStr(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "POWER ON (normal)";
+    case ESP_RST_SW:        return "software restart";
+    case ESP_RST_PANIC:     return "CRASH (panic / exception)";
+    case ESP_RST_INT_WDT:   return "INTERRUPT WATCHDOG";
+    case ESP_RST_TASK_WDT:  return "TASK WATCHDOG";
+    case ESP_RST_WDT:       return "OTHER WATCHDOG";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT (power supply too weak!)";
+    case ESP_RST_DEEPSLEEP: return "deep sleep wake";
+    case ESP_RST_USB:       return "USB reset";
+    case ESP_RST_EXT:       return "reset pin";
+    default:                return "unknown";
+  }
+}
 
 // ---------------------------------------------------------------- settings
 #define PIN_I2S_BCLK 4
@@ -118,7 +143,7 @@ static esp_err_t micFill(void *arg, void *out, size_t len, size_t *bytes_read, u
 static void onSrEvent(void *arg, sr_event_t event, int command_id, int phrase_id) {
   switch (event) {
     case SR_EVENT_WAKEWORD:
-      Serial.println(">> Wake word heard - say a command");
+      LOGLN(">> Wake word heard - say a command");
       sr_set_mode(SR_MODE_COMMAND);              // mono mic: no CHANNEL event follows
       break;
 
@@ -129,7 +154,7 @@ static void onSrEvent(void *arg, sr_event_t event, int command_id, int phrase_id
     case SR_EVENT_COMMAND: {
       const char *phrase = (phrase_id >= 0 && phrase_id < N_CMDS) ? srCommands[phrase_id].str : "?";
       const char *name   = (command_id >= 0 && command_id <= V_SLOWER) ? VOICE_NAMES[command_id] : "?";
-      Serial.printf("\n*** COMMAND: %-8s  (heard \"%s\") ***\n\n", name, phrase);
+      LOG("\n*** COMMAND: %-8s  (heard \"%s\") ***\n\n", name, phrase);
       // the library switches detection OFF after every result -> turn it back on
       sr_set_mode(SR_MODE_COMMAND);
       break;
@@ -137,7 +162,7 @@ static void onSrEvent(void *arg, sr_event_t event, int command_id, int phrase_id
 
     case SR_EVENT_TIMEOUT:
 #if USE_WAKEWORD
-      Serial.println(">> Timeout - say \"Hi ESP\" again");
+      LOGLN(">> Timeout - say \"Hi ESP\" again");
       sr_set_mode(SR_MODE_WAKEWORD);
 #else
       sr_set_mode(SR_MODE_COMMAND);              // keep listening forever
@@ -152,30 +177,39 @@ static void onSrEvent(void *arg, sr_event_t event, int command_id, int phrase_id
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("\n=== Voice command test ===");
-  Serial.printf("Arduino core %d.%d.%d\n", ESP_ARDUINO_VERSION_MAJOR, ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH);
+  esp_reset_reason_t rr = esp_reset_reason();
+  if (rr == ESP_RST_POWERON) bootCount = 0;
+  bootCount++;
+  LOGLN("\n=== Voice command test ===");
+  LOG("Boot #%lu, last reset reason: %s\n", (unsigned long)bootCount, resetReasonStr(rr));
+  LOG("Arduino core %d.%d.%d\n", ESP_ARDUINO_VERSION_MAJOR, ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH);
 
   // ---- pre-flight checks (the usual reasons ESP-SR crashes at boot)
   bool ok = true;
   if (!psramFound()) {
-    Serial.println("ERROR: no PSRAM. Tools > PSRAM > OPI PSRAM");
+    LOGLN("ERROR: no PSRAM. Tools > PSRAM > OPI PSRAM");
     ok = false;
   } else {
-    Serial.printf("PSRAM: %u KB free\n", (unsigned)(ESP.getFreePsram() / 1024));
+    LOG("PSRAM: %u KB free\n", (unsigned)(ESP.getFreePsram() / 1024));
   }
   if (!esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "model")) {
-    Serial.println("ERROR: no 'model' partition. Tools > Partition Scheme > ESP SR 16M (3MB APP/7MB SPIFFS/2.9MB MODEL)");
+    LOGLN("ERROR: no 'model' partition. Tools > Partition Scheme > ESP SR 16M (3MB APP/7MB SPIFFS/2.9MB MODEL)");
     ok = false;
   }
-  if (!ok) { Serial.println("Fix the settings above and upload again."); while (true) delay(1000); }
+  if (!ok) { LOGLN("Fix the settings above and upload again."); while (true) delay(1000); }
+
+  LOG("Free heap: %u KB internal, %u KB PSRAM\n", (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getFreePsram() / 1024));
+  LOGLN("[step 1] starting I2S microphone...");
 
   // ---- microphone: same mode that passed tests/mic_test (32-bit stereo, mic on LEFT)
   i2s.setPins(PIN_I2S_BCLK, PIN_I2S_WS, -1, PIN_I2S_SD);
   i2s.setTimeout(1000);
   if (!i2s.begin(I2S_MODE_STD, 16000, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
-    Serial.println("ERROR: I2S begin failed");
+    LOGLN("ERROR: I2S begin failed");
     while (true) delay(1000);
   }
+
+  LOGLN("[step 2] I2S OK, starting speech recognition...");
 
   // ---- speech recognition
   sr_mode_t startMode = USE_WAKEWORD ? SR_MODE_WAKEWORD : SR_MODE_COMMAND;
@@ -189,16 +223,17 @@ void setup() {
   esp_err_t err = sr_start(micFill, NULL, SR_CHANNELS_MONO, startMode, srCommands, N_CMDS, onSrEvent, NULL);
 #endif
   if (err != ESP_OK) {
-    Serial.printf("ERROR: sr_start failed (%s)\n", esp_err_to_name(err));
+    LOG("ERROR: sr_start failed (%s)\n", esp_err_to_name(err));
     while (true) delay(1000);
   }
 
+  LOG("[step 3] speech recognition running. Free internal heap: %u KB\n", (unsigned)(ESP.getFreeHeap() / 1024));
 #if USE_WAKEWORD
-  Serial.println("Ready. Say \"Hi ESP\", then: forward / backward / left / right / stop / faster / slower");
+  LOGLN("Ready. Say \"Hi ESP\", then: forward / backward / left / right / stop / faster / slower");
 #else
-  Serial.println("Ready. Say: forward / backward / left / right / stop / faster / slower");
+  LOGLN("Ready. Say: forward / backward / left / right / stop / faster / slower");
 #endif
-  Serial.println("Tip: speak clearly, about 30-50 cm from the mic.\n");
+  LOGLN("Tip: speak clearly, about 30-50 cm from the mic.\n");
 }
 
 void loop() {
@@ -210,10 +245,10 @@ void loop() {
     uint64_t ss = lvlSumSq;
     lvlCount = 0; lvlSumSq = 0; lvlClip = 0; lvlPeak = 0;
     if (n == 0) {
-      Serial.println("[MIC] no audio reaching ESP-SR!");
+      LOGLN("[MIC] no audio reaching ESP-SR!");
     } else {
       uint32_t rms = (uint32_t)sqrt((double)ss / n);
-      Serial.printf("[MIC] rms=%5lu peak=%5lu clip=%lu  %s\n", (unsigned long)rms, (unsigned long)peak, (unsigned long)clip,
+      LOG("[MIC] rms=%5lu peak=%5lu clip=%lu  %s\n", (unsigned long)rms, (unsigned long)peak, (unsigned long)clip,
                     clip > 50 ? "<- TOO LOUD: increase MIC_SHIFT" : "");
     }
   }
