@@ -34,9 +34,9 @@
  *
  * Wiring (final):
  *   GPS RX<-18 TX->17 | INMP441 BCLK 4, WS 5, SD 6 (L/R pin tied to GND = Left channel)
- *   US front TRIG 14 ECHO 21 | US rear TRIG 47 ECHO 38 (both ECHO pins via voltage divider)
+ *   US front TRIG 14 ECHO 21 | US rear TRIG 16 ECHO 38 (both ECHO pins via voltage divider)
  *   TFT SCK 12 MOSI 11 CS 10 DC 9 RST 8 LED 3.3V | Touch CLK 12 DIN 11 DO 13 CS 7 (IRQ not connected)
- *   L298N: ENA 1, IN1 2, IN2 42, IN3 41, IN4 40, ENB 39 (ENA/ENB jumpers removed) | Buzzer 15
+ *   L298N: ENA 1, IN1 2, IN2 42, IN3 41, IN4 40, ENB 39 (ENA/ENB jumpers removed) | Buzzer 47
  */
 
 #include <Arduino.h>
@@ -78,7 +78,7 @@
 #define PIN_I2S_SD   6
 #define PIN_F_TRIG   14
 #define PIN_F_ECHO   21
-#define PIN_R_TRIG   47
+#define PIN_R_TRIG   16
 #define PIN_R_ECHO   38
 
 // L298N Motor Driver Pins
@@ -89,10 +89,10 @@
 #define PIN_IN4      40      // Right motor dir B
 #define PIN_ENB      39      // Right motor PWM speed
 
-#define PIN_BUZZER   15
+#define PIN_BUZZER   47
 
 // ---------------------------------------------------------------- tuning
-#define LEFT_INVERT           false   // flip to true if left wheel drives backward
+#define LEFT_INVERT           true    // left motor is wired reversed on this car
 #define RIGHT_INVERT          false   // flip to true if right wheel drives backward
 #define PWM_FREQ              2000
 #define MIN_PWM               100     // below this the gear motors stall
@@ -144,6 +144,22 @@ struct Echo {
   volatile bool rose = false;     // echo pulse started  (sensor answered)
   volatile bool done = false;     // echo pulse finished (distance measured)
 };
+
+// Ultrasonic result + filter state. Must be defined up here (before any function) because
+// Arduino IDE auto-generates function prototypes near the top of the file.
+enum UsResult : uint8_t { US_OK, US_FAR, US_NOREPLY };
+
+struct UsFilter {
+  float hist[3] = {DIST_NONE, DIST_NONE, DIST_NONE};
+  uint8_t idx = 0;
+  uint8_t farCnt = 0, failCnt = 0, okCnt = 0;
+  bool close = false, fault = false;
+  float dist = DIST_NONE;
+  UsResult last = US_FAR;
+};
+
+// Wi-Fi state shown at the top right of the TFT (also needed before the functions)
+enum WifiState : uint8_t { WS_OFF, WS_CONNECTING, WS_CONNECTED, WS_LOST, WS_AP };
 
 // ---------------------------------------------------------------- display config (LovyanGFX)
 class LGFX : public lgfx::LGFX_Device {
@@ -224,8 +240,6 @@ volatile int      gSpeed = SPEED_DEFAULT;
 const char* volatile gVoiceText = "-";       // last voice command heard
 volatile bool     gVoiceAwake = false;       // true = listening for commands (after "Hi ESP")
 volatile bool     gVoiceOk = false;          // true = speech recognition started
-// Wi-Fi state shown at the top right of the TFT
-enum WifiState : uint8_t { WS_OFF, WS_CONNECTING, WS_CONNECTED, WS_LOST, WS_AP };
 volatile WifiState gWifi = WS_OFF;
 char              gIpText[24] = "no network"; // IP shown under the Wi-Fi state
 
@@ -404,8 +418,6 @@ void motorTask(void *) {
 // A median of the last 3 readings removes single wrong values. 5 NOREPLY in a row =
 // SENSOR ERROR, which blocks motion in that direction (fail-safe) until it answers again.
 
-enum UsResult : uint8_t { US_OK, US_FAR, US_NOREPLY };
-
 void IRAM_ATTR isrFront() {
   if (digitalRead(PIN_F_ECHO)) { echoF.t0 = micros(); echoF.rose = true; }
   else if (echoF.rose && !echoF.done) { echoF.dur = micros() - echoF.t0; echoF.done = true; }
@@ -435,15 +447,6 @@ static UsResult measure(int trig, int echoPin, Echo &e, float &cm) {
   cm = (d < 116) ? 2.0f : d / 58.0f;             // < 2 cm counts as 2 cm (very close!)
   return US_OK;
 }
-
-struct UsFilter {
-  float hist[3] = {DIST_NONE, DIST_NONE, DIST_NONE};
-  uint8_t idx = 0;
-  uint8_t farCnt = 0, failCnt = 0, okCnt = 0;
-  bool close = false, fault = false;
-  float dist = DIST_NONE;
-  UsResult last = US_FAR;
-};
 
 static float median3(float a, float b, float c) {
   if (a > b) { float t = a; a = b; b = t; }
