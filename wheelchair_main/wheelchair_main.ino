@@ -10,7 +10,7 @@
  *   Partition: "ESP SR 16M (3MB APP/6MB SPIFFS/3.9MB MODEL)"   (needed for voice)
  *   USB CDC On Boot: Enabled
  *
- * Core 0 : motor/safety (prio 5), ultrasonic (4), GPS (2), buzzer (2), TFT+touch UI (1),
+ * Core 0 : motor/safety (prio 5), ultrasonic (4), GPS (2), buzzer (2), TFT+touch UI (1), Wi-Fi web (1),
  *          ESP-SR audio feed task (5, created by the library)
  * Core 1 : Arduino loop() + ESP-SR recognition / event tasks (created by the library)
  *
@@ -20,6 +20,15 @@
  *   say "stop"    -> chair stops and voice goes back to sleep (say "Hi ESP" again to move)
  *   silence       -> after ~6 s voice goes back to sleep, BUT only while the chair is stopped:
  *                    while it is moving it keeps listening so "stop" always works without "Hi ESP"
+ *
+ * Wi-Fi (monitoring only - the app can READ status, it can NEVER drive the chair):
+ *   1. Tries to join WIFI_SSID (your phone hotspot or home router) for 15 s.
+ *   2. If that fails it makes its own network "Wheelchair-ESP32" (password wheelchair123),
+ *      IP 192.168.4.1.
+ *   The IP is shown on the TFT (top right, under the title) and in the Serial Monitor.
+ *   Open  http://<IP>/        in the phone browser  -> live status page
+ *         http://<IP>/status  from the mobile app    -> JSON data
+ *   Losing Wi-Fi changes nothing for driving or safety.
  *
  * Wiring (final):
  *   GPS RX<-18 TX->17 | INMP441 BCLK 4, WS 5, SD 6 (L/R pin tied to GND = Left channel)
@@ -41,10 +50,21 @@
 #define BUZZER_PASSIVE 1     // 1 = passive buzzer (PWM tone), 0 = active buzzer (on/off)
 #define GPS_DEBUG      1     // 1 = print GPS status to Serial Monitor (115200) every 3 s
 #define MIC_SHIFT      4     // mic gain: smaller = LOUDER (4 = x16, tested OK). 5 if it clips a lot
+#define ENABLE_WIFI    1     // 1 = Wi-Fi status web server for the caregiver app
+
+// ---- Wi-Fi: put your phone hotspot / router name and password here
+#define WIFI_SSID      "YOUR_WIFI_NAME"
+#define WIFI_PASS      "YOUR_WIFI_PASSWORD"
+#define AP_SSID        "Wheelchair-ESP32"   // own network if WIFI_SSID is not found
+#define AP_PASS        "wheelchair123"      // at least 8 characters
 
 #if ENABLE_VOICE
 #include "ESP_I2S.h"
 #include "ESP_SR.h"
+#endif
+#if ENABLE_WIFI
+#include <WiFi.h>
+#include <WebServer.h>
 #endif
 
 // ---------------------------------------------------------------- pins
@@ -199,6 +219,7 @@ volatile int      gSpeed = SPEED_DEFAULT;
 const char* volatile gVoiceText = "-";       // last voice command heard
 volatile bool     gVoiceAwake = false;       // true = listening for commands (after "Hi ESP")
 volatile bool     gVoiceOk = false;          // true = speech recognition started
+char              gIpText[24] = "WiFi off";  // shown on the TFT
 
 volatile bool     gAlarm = false;
 volatile uint32_t gBeepUntil = 0;
@@ -519,8 +540,16 @@ static void drawTelemetry() {
 
   fmtDist(f, sizeof f, gDistF);
   fmtDist(r, sizeof r, gDistR);
-  snprintf(b, sizeof b, "Front:%s cm  Rear:%s cm", f, r);
-  txt(30, &fonts::Font2, (fc || rc) ? C_ORANGE : C_CYAN, C_BLACK, b);
+  snprintf(b, sizeof b, "F:%s R:%s cm", f, r);
+  tft.setFont(&fonts::Font2);
+  tft.setTextColor((fc || rc) ? C_ORANGE : C_CYAN, C_BLACK);
+  tft.setTextDatum(lgfx::top_left);
+  tft.setTextPadding(140);
+  tft.drawString(b, 4, 30);
+  tft.setTextColor(C_WHITE, C_BLACK);                        // Wi-Fi IP on the right
+  tft.setTextDatum(lgfx::top_right);
+  tft.setTextPadding(170);
+  tft.drawString(gIpText, 316, 30);
 
   // voice status line: green while listening, white while asleep
   if (!gVoiceOk) {
@@ -766,6 +795,100 @@ static void voiceBegin() {
 }
 #endif
 
+// ================================================================ WI-FI STATUS SERVER (read-only)
+#if ENABLE_WIFI
+WebServer server(80);
+
+static const char *motionName(Motion m) {
+  static const char *n[] = {"STOPPED", "FORWARD", "BACKWARD", "LEFT", "RIGHT"};
+  return n[m];
+}
+
+// GET /status -> JSON for the mobile app
+static void handleStatus() {
+  GpsData g;
+  if (xSemaphoreTake(gpsMutex, pdMS_TO_TICKS(50)) == pdTRUE) { g = gGps; xSemaphoreGive(gpsMutex); }
+  float df = gDistF, dr = gDistR;
+  char j[640];
+  snprintf(j, sizeof j,
+    "{\"motion\":\"%s\",\"speed\":%d,\"estop\":%s,"
+    "\"front_cm\":%d,\"rear_cm\":%d,\"obstacle_front\":%s,\"obstacle_rear\":%s,"
+    "\"voice_ok\":%s,\"voice_listening\":%s,\"last_voice\":\"%s\","
+    "\"gps_alive\":%s,\"gps_fix\":%s,\"lat\":%.6f,\"lon\":%.6f,\"sats\":%lu,\"kmh\":%.1f,"
+    "\"map\":\"https://maps.google.com/?q=%.6f,%.6f\","
+    "\"wifi_rssi\":%d,\"uptime_s\":%lu}",
+    motionName(gMotion), (int)gSpeed, gEstop ? "true" : "false",
+    df >= 400 ? -1 : (int)df, dr >= 400 ? -1 : (int)dr,
+    gFrontClose ? "true" : "false", gRearClose ? "true" : "false",
+    gVoiceOk ? "true" : "false", gVoiceAwake ? "true" : "false", (const char *)gVoiceText,
+    g.alive ? "true" : "false", g.fix ? "true" : "false", g.lat, g.lon, (unsigned long)g.sats, g.kmh,
+    g.lat, g.lon,
+    WiFi.getMode() == WIFI_STA ? (int)WiFi.RSSI() : 0, (unsigned long)(millis() / 1000));
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", j);
+}
+
+// GET / -> small live page to check everything from the phone browser
+static const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Wheelchair</title><style>body{font-family:sans-serif;margin:16px;background:#111;color:#eee}
+h1{font-size:20px}td{padding:4px 10px;border-bottom:1px solid #333}.bad{color:#f55}.ok{color:#5f5}</style></head>
+<body><h1>Smart Wheelchair - live status</h1><table id=t></table><p><a id=m href=#>Open location in Maps</a></p>
+<script>
+async function u(){try{const d=await(await fetch('/status')).json();let h='';
+for(const k in d){if(k=='map')continue;let c=(k=='estop'||k.startsWith('obstacle'))&&d[k]?'bad':'';h+=`<tr><td>${k}</td><td class=${c}>${d[k]}</td></tr>`}
+document.getElementById('t').innerHTML=h;document.getElementById('m').href=d.map;}catch(e){}}
+u();setInterval(u,1000);</script></body></html>)HTML";
+
+static void handleRoot() { server.send_P(200, "text/html", PAGE); }
+
+static void setIp(const char *prefix, IPAddress ip) {
+  snprintf(gIpText, sizeof gIpText, "%s%u.%u.%u.%u", prefix, ip[0], ip[1], ip[2], ip[3]);
+}
+
+void netTask(void *) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  snprintf(gIpText, sizeof gIpText, "WiFi connecting");
+  Serial.printf("[WIFI] connecting to \"%s\"...\n", WIFI_SSID);
+
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) vTaskDelay(pdMS_TO_TICKS(250));
+
+  bool apMode = (WiFi.status() != WL_CONNECTED);
+  if (apMode) {                                   // no router / hotspot -> make our own network
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(AP_SSID, AP_PASS);
+    setIp("AP ", WiFi.softAPIP());
+    Serial.printf("[WIFI] \"%s\" not found. Own network: \"%s\" password \"%s\"\n", WIFI_SSID, AP_SSID, AP_PASS);
+    Serial.printf("[WIFI] connect the phone to it, then open http://%s/\n", WiFi.softAPIP().toString().c_str());
+  } else {
+    setIp("", WiFi.localIP());
+    Serial.printf("[WIFI] connected, IP = %s   open http://%s/\n",
+                  WiFi.localIP().toString().c_str(), WiFi.localIP().toString().c_str());
+  }
+
+  server.on("/", handleRoot);
+  server.on("/status", handleStatus);
+  server.onNotFound([]() { server.send(404, "text/plain", "use / or /status"); });
+  server.begin();
+
+  bool wasConnected = !apMode;
+  for (;;) {
+    server.handleClient();
+    if (!apMode) {                                // keep the IP on screen up to date
+      bool c = (WiFi.status() == WL_CONNECTED);
+      if (c && !wasConnected) { setIp("", WiFi.localIP()); Serial.printf("[WIFI] reconnected, IP = %s\n", WiFi.localIP().toString().c_str()); }
+      if (!c && wasConnected) { snprintf(gIpText, sizeof gIpText, "WiFi lost"); Serial.println("[WIFI] connection lost, retrying"); }
+      wasConnected = c;
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+#endif
+
 // ================================================================ SETUP / LOOP
 void setup() {
   // 1) Motors safe before anything else
@@ -803,6 +926,10 @@ void setup() {
   xTaskCreatePinnedToCore(gpsTask,        "gps",    4096, NULL, 2, NULL, 0);
   xTaskCreatePinnedToCore(buzzerTask,     "buzzer", 2048, NULL, 2, NULL, 0);
   xTaskCreatePinnedToCore(uiTask,         "ui",     8192, NULL, 1, NULL, 0);
+
+#if ENABLE_WIFI
+  xTaskCreatePinnedToCore(netTask,        "net",    6144, NULL, 1, NULL, 0);
+#endif
 
   // 5) Voice (the library creates its own tasks)
 #if ENABLE_VOICE
