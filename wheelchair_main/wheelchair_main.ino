@@ -110,7 +110,7 @@
 #define VOICE_MOVE_TIMEOUT_MS 5000    // voice-started motion auto-stops (0 = disabled)
 #define ESTOP_COOLDOWN_MS     500     // minimum delay before E-Stop can be reset via touch
 #define BUZZER_FREQ           2500
-#define GPS_BAUD              9600    // NEO-6M default
+#define GPS_BAUD              9600    // NEO-6M default (other speeds are found automatically)
 #define GPS_STALE_MS          3000    // fix older than this is treated as lost
 #define GPS_ALIVE_MS          3000    // no GPS characters for this long = "NO DATA"
 
@@ -136,7 +136,11 @@ struct GpsData {
   bool fix = false;        // valid and fresh position
   bool alive = false;      // GPS module is sending characters
   double lat = 0, lon = 0;
-  uint32_t sats = 0;
+  uint32_t sats = 0;        // satellites USED in the fix
+  uint32_t satsView = 0;    // satellites the antenna can SEE (from $GPGSV)
+  uint32_t baud = 0;        // detected GPS baud rate (0 = not found yet)
+  bool everFix = false;     // had a fix since power-up (lat/lon = last known position)
+  uint32_t fixAgeS = 0;     // seconds since the last good fix
   double kmh = 0;
 };
 
@@ -526,45 +530,101 @@ void buzzerTask(void *) {
 }
 
 // ================================================================ GPS
-void gpsTask(void *) {
-  Serial1.setRxBufferSize(2048);                   // must be set before begin()
-  Serial1.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
+// Satellites in VIEW (field 3 of $GPGSV). TinyGPS++ only gives satellites USED in a fix,
+// which is 0 until the fix happens - "in view" tells you if the antenna sees the sky at all.
+TinyGPSCustom gpsSatsView(gps, "GPGSV", 3);
 
-  uint32_t lastChars = 0, lastDataMs = millis(), lastDbg = 0;
+// Listen for `ms` at one baud rate and count good NMEA sentences (checksum OK).
+static bool gpsTryBaud(uint32_t baud, uint32_t ms) {
+  Serial1.end();
+  Serial1.setRxBufferSize(2048);                   // must be set before begin()
+  Serial1.begin(baud, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
+  uint32_t good0 = gps.passedChecksum(), t0 = millis();
+  while (millis() - t0 < ms) {
+    while (Serial1.available()) gps.encode(Serial1.read());
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  return gps.passedChecksum() - good0 >= 2;
+}
+
+// Many NEO-6M clones are set to another speed than 9600. With the wrong speed the module
+// "sends data" but every sentence is garbage, so the fix stays NO forever.
+static uint32_t gpsFindBaud() {
+  static const uint32_t bauds[] = {GPS_BAUD, 9600, 38400, 115200, 57600, 19200, 4800};
+  for (uint32_t b : bauds) {
+    if (gpsTryBaud(b, 1500)) { Serial.printf("[GPS] module found at %lu baud\n", (unsigned long)b); return b; }
+  }
+  Serial.println("[GPS] no valid NMEA at any baud - check wiring (GPS TX -> GPIO 18) and power");
+  Serial1.end();
+  Serial1.setRxBufferSize(2048);
+  Serial1.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
+  return 0;
+}
+
+void gpsTask(void *) {
+  uint32_t baud = gpsFindBaud();
+  uint32_t lastGood = gps.passedChecksum(), lastGoodMs = millis(), lastDbg = 0, lastFixMs = 0;
+  uint32_t lastSearch = millis(), satsView = 0, startMs = millis();
+  bool everFix = false;
+  double lat = 0, lon = 0;
+
   for (;;) {
     int n = 0;
     while (Serial1.available() && n < 256) { gps.encode(Serial1.read()); n++; }
 
-    // is the module still talking to us?
-    uint32_t chars = gps.charsProcessed();
-    if (chars != lastChars) { lastChars = chars; lastDataMs = millis(); }
-    bool alive = (millis() - lastDataMs) < GPS_ALIVE_MS;
+    // alive = GOOD sentences are arriving (not just noise at the wrong baud rate)
+    uint32_t good = gps.passedChecksum();
+    if (good != lastGood) { lastGood = good; lastGoodMs = millis(); }
+    bool alive = (millis() - lastGoodMs) < GPS_ALIVE_MS;
 
-    // a valid AND fresh position (an old fix is treated as lost)
+    // lost the module or never found it: search the baud rates again every 10 s
+    if (!alive && millis() - lastSearch > 10000) {
+      lastSearch = millis();
+      baud = gpsFindBaud();
+      lastGood = gps.passedChecksum();
+      if (baud) lastGoodMs = millis();
+      continue;
+    }
+
+    if (gpsSatsView.isUpdated()) satsView = atoi(gpsSatsView.value());
+
+    // a valid AND fresh position (an old fix is treated as lost, but kept as "last known")
     bool fix = gps.location.isValid() && gps.location.age() < GPS_STALE_MS;
+    if (fix) {
+      lat = gps.location.lat(); lon = gps.location.lng();
+      if (!everFix) Serial.printf("[GPS] FIRST FIX after %lu s\n", (unsigned long)((millis() - startMs) / 1000));
+      everFix = true; lastFixMs = millis();
+    }
 
     if (xSemaphoreTake(gpsMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-      gGps.alive = alive;
-      gGps.fix   = fix;
-      if (fix) {
-        gGps.lat = gps.location.lat();
-        gGps.lon = gps.location.lng();
-      }
-      gGps.sats = gps.satellites.isValid() ? gps.satellites.value() : 0;
-      gGps.kmh  = gps.speed.isValid() ? gps.speed.kmph() : 0;
+      gGps.alive    = alive;
+      gGps.fix      = fix;
+      gGps.everFix  = everFix;
+      gGps.lat      = lat;
+      gGps.lon      = lon;
+      gGps.fixAgeS  = everFix ? (millis() - lastFixMs) / 1000 : 0;
+      gGps.sats     = gps.satellites.isValid() ? gps.satellites.value() : 0;
+      gGps.satsView = alive ? satsView : 0;
+      gGps.baud     = baud;
+      gGps.kmh      = (fix && gps.speed.isValid()) ? gps.speed.kmph() : 0;
       xSemaphoreGive(gpsMutex);
     }
 
 #if GPS_DEBUG
     if (millis() - lastDbg >= 3000) {
       lastDbg = millis();
-      Serial.printf("[GPS] chars=%lu good=%lu bad=%lu sats=%u fix=%s alive=%s\n",
-                    (unsigned long)gps.charsProcessed(),
-                    (unsigned long)gps.passedChecksum(),
-                    (unsigned long)gps.failedChecksum(),
-                    gps.satellites.isValid() ? (unsigned)gps.satellites.value() : 0u,
-                    fix ? "YES" : "no",
-                    alive ? "yes" : "NO DATA");
+      unsigned used = gps.satellites.isValid() ? (unsigned)gps.satellites.value() : 0u;
+      Serial.printf("[GPS] baud=%lu good=%lu bad=%lu inView=%lu used=%u fix=%s  ",
+                    (unsigned long)baud, (unsigned long)gps.passedChecksum(),
+                    (unsigned long)gps.failedChecksum(), (unsigned long)satsView, used,
+                    fix ? "YES" : "no");
+      // plain-language reason, so you know what to do
+      if (!alive)             Serial.println("-> NO DATA: check GPS TX->GPIO18, GND, power (use 5V on VCC)");
+      else if (fix)           Serial.printf("-> OK %.6f, %.6f  https://maps.google.com/?q=%.6f,%.6f\n", lat, lon, lat, lon);
+      else if (satsView == 0) Serial.println("-> sees NO satellites: go outdoors / open sky, antenna side UP, away from TFT & motors");
+      else if (satsView < 4)  Serial.println("-> few satellites: needs 4+ for a fix, move to open sky");
+      else                    Serial.printf("-> satellites seen, getting fix... (%lu s since power-up, cold start takes 1-5 min)\n",
+                                            (unsigned long)((millis() - startMs) / 1000));
     }
 #endif
     vTaskDelay(pdMS_TO_TICKS(20));
@@ -675,9 +735,14 @@ static void drawTelemetry() {
   } else if (g.fix) {
     snprintf(b, sizeof b, "Lat: %.6f", g.lat);             txt(66, &fonts::Font2, C_GREEN, C_BLACK, b);
     snprintf(b, sizeof b, "Lon: %.6f  Sat:%u", g.lon, (unsigned)g.sats); txt(84, &fonts::Font2, C_GREEN, C_BLACK, b);
+  } else if (g.everFix) {               // lost the fix: show the last known position
+    snprintf(b, sizeof b, "GPS: no fix, last %lus ago", (unsigned long)g.fixAgeS); txt(66, &fonts::Font2, C_ORANGE, C_BLACK, b);
+    snprintf(b, sizeof b, "%.5f,%.5f  in view:%u", g.lat, g.lon, (unsigned)g.satsView); txt(84, &fonts::Font2, C_ORANGE, C_BLACK, b);
   } else {
-    txt(66, &fonts::Font2, C_YELLOW, C_BLACK, "GPS: searching for fix...");
-    snprintf(b, sizeof b, "Satellites: %u", (unsigned)g.sats); txt(84, &fonts::Font2, C_YELLOW, C_BLACK, b);
+    txt(66, &fonts::Font2, C_YELLOW, C_BLACK, g.satsView == 0 ? "GPS: no satellites - go outdoors"
+                                                             : "GPS: searching for fix...");
+    snprintf(b, sizeof b, "Sats in view: %u  used: %u", (unsigned)g.satsView, (unsigned)g.sats);
+    txt(84, &fonts::Font2, C_YELLOW, C_BLACK, b);
   }
 }
 
@@ -930,13 +995,14 @@ static void handleStatus() {
   GpsData g;
   if (xSemaphoreTake(gpsMutex, pdMS_TO_TICKS(50)) == pdTRUE) { g = gGps; xSemaphoreGive(gpsMutex); }
   float df = gDistF, dr = gDistR;
-  char j[640];
+  char j[768];
   snprintf(j, sizeof j,
     "{\"motion\":\"%s\",\"speed\":%d,\"estop\":%s,"
     "\"front_cm\":%d,\"rear_cm\":%d,\"obstacle_front\":%s,\"obstacle_rear\":%s,"
     "\"front_sensor_ok\":%s,\"rear_sensor_ok\":%s,"
     "\"voice_ok\":%s,\"voice_listening\":%s,\"last_voice\":\"%s\","
     "\"gps_alive\":%s,\"gps_fix\":%s,\"lat\":%.6f,\"lon\":%.6f,\"sats\":%lu,\"kmh\":%.1f,"
+    "\"sats_view\":%lu,\"gps_ever_fix\":%s,\"gps_age_s\":%lu,"
     "\"map\":\"https://maps.google.com/?q=%.6f,%.6f\","
     "\"wifi_rssi\":%d,\"uptime_s\":%lu}",
     motionName(gMotion), (int)gSpeed, gEstop ? "true" : "false",
@@ -945,6 +1011,7 @@ static void handleStatus() {
     gFrontFault ? "false" : "true", gRearFault ? "false" : "true",
     gVoiceOk ? "true" : "false", gVoiceAwake ? "true" : "false", (const char *)gVoiceText,
     g.alive ? "true" : "false", g.fix ? "true" : "false", g.lat, g.lon, (unsigned long)g.sats, g.kmh,
+    (unsigned long)g.satsView, g.everFix ? "true" : "false", (unsigned long)g.fixAgeS,
     g.lat, g.lon,
     WiFi.getMode() == WIFI_STA ? (int)WiFi.RSSI() : 0, (unsigned long)(millis() / 1000));
   server.sendHeader("Access-Control-Allow-Origin", "*");
