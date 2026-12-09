@@ -17,7 +17,7 @@
  * Voice flow:
  *   say "Hi ESP"  -> short beep, screen shows LISTENING
  *   say a command -> forward / backward / left / right / faster / slower (more commands allowed)
- *                    or in Arabic: amam / wara / yasar / yameen / asra3 / abta2  (ENABLE_ARABIC)
+ *                    or in Arabic: amam / wara / yasar / yameen / asra / abta  (ENABLE_ARABIC)
  *   say "stop"    -> (Arabic: "qif" / "waqqif") chair stops and voice goes back to sleep (say "Hi ESP" again to move)
  *   silence       -> after ~6 s voice goes back to sleep, BUT only while the chair is stopped:
  *                    while it is moving it keeps listening so "stop" always works without "Hi ESP"
