@@ -17,7 +17,8 @@
  * Voice flow:
  *   say "Hi ESP"  -> short beep, screen shows LISTENING
  *   say a command -> forward / backward / left / right / faster / slower (more commands allowed)
- *   say "stop"    -> chair stops and voice goes back to sleep (say "Hi ESP" again to move)
+ *                    or in Arabic: amam / wara / yasar / yameen / asra3 / abta2  (ENABLE_ARABIC)
+ *   say "stop"    -> (Arabic: "qif" / "waqqif") chair stops and voice goes back to sleep (say "Hi ESP" again to move)
  *   silence       -> after ~6 s voice goes back to sleep, BUT only while the chair is stopped:
  *                    while it is moving it keeps listening so "stop" always works without "Hi ESP"
  *
@@ -54,6 +55,7 @@
 #define US_DEBUG       1     // 1 = print ultrasonic readings to Serial every 0.5 s (for wiring checks)
 #define MIC_SHIFT      4     // mic gain: smaller = LOUDER (4 = x16, tested OK). 5 if it clips a lot
 #define ENABLE_WIFI    1     // 1 = Wi-Fi status web server for the caregiver app
+#define ENABLE_ARABIC  1     // 1 = Arabic voice commands as well as English (both active at once)
 
 // ---- Wi-Fi: put your phone hotspot / router name and password here
 #define WIFI_SSID      "YOUR_WIFI_NAME"
@@ -788,7 +790,26 @@ static const sr_cmd_t srCommands[] = {
   CMD(V_FASTER, "speed up",     "SPmD cP"),
   CMD(V_SLOWER, "slower",       "SLbk"),
   CMD(V_SLOWER, "slow down",    "SLb DtN"),
+#if ENABLE_ARABIC
+  // ---- Arabic. ESP-SR has no Arabic model, so these are Arabic words written with the
+  // English model's sounds. Say them clearly. If one is weak, try the other phrase for it.
+  //   AA=n AE=a AH=c IH=g IY=m UW=o, consonants = same letter
+  CMD(V_FWD,    "amam",         "cMnM"),       // أمام
+  CMD(V_FWD,    "la amam",      "Ln cMnM"),    // لَ أمام
+  CMD(V_FWD,    "quddam",       "KoDnM"),      // قدّام (Lebanese)
+  CMD(V_BACK,   "wara",         "WnRn"),       // وَرا
+  CMD(V_BACK,   "la wara",      "Ln WnRn"),    // لَ وَرا
+  CMD(V_LEFT,   "yasar",        "YnSnR"),      // يسار
+  CMD(V_LEFT,   "ala al yasar", "cLn cL YnSnR"), // على اليسار
+  CMD(V_RIGHT,  "yameen",       "YnMmN"),      // يمين
+  CMD(V_RIGHT,  "ala al yameen","cLn cL YnMmN"), // على اليمين
+  CMD(V_STOP,   "qif",          "KgF"),        // قِف
+  CMD(V_STOP,   "waqqif",       "WcKgF"),      // وَقِّف
+  CMD(V_FASTER, "asra",         "cSRn"),       // أسرع
+  CMD(V_SLOWER, "abta",         "cBTn"),       // أبطأ
+#endif
 };
+static const int N_EN_CMDS = 19;             // English phrases come first in the list above
 static const int N_CMDS = sizeof(srCommands) / sizeof(srCommands[0]);
 
 // ---- audio feed: INMP441 32-bit -> 16-bit for ESP-SR, DC removed, gain applied.
@@ -825,17 +846,15 @@ static void voiceSleep(const char *why) {
   Serial.printf("[VOICE] sleeping (%s) - say \"Hi ESP\"\n", why);
 }
 
-static void voiceHandle(int id) {
-  switch (id) {
-    case V_FWD:    gVoiceText = "Forward";  sendCmd(C_FWD,    SRC_VOICE); break;
-    case V_BACK:   gVoiceText = "Backward"; sendCmd(C_BACK,   SRC_VOICE); break;
-    case V_LEFT:   gVoiceText = "Left";     sendCmd(C_LEFT,   SRC_VOICE); break;
-    case V_RIGHT:  gVoiceText = "Right";    sendCmd(C_RIGHT,  SRC_VOICE); break;
-    case V_STOP:   gVoiceText = "STOP";     sendCmd(C_STOP,   SRC_VOICE); break;
-    case V_FASTER: gVoiceText = "Faster";   sendCmd(C_FASTER, SRC_VOICE); break;
-    case V_SLOWER: gVoiceText = "Slower";   sendCmd(C_SLOWER, SRC_VOICE); break;
-    default: return;
-  }
+// phrase_id = position in srCommands, so it tells us which language was spoken.
+// The TFT font has no Arabic letters, so Arabic commands are shown as "Fwd-AR" etc.
+static void voiceHandle(int id, int phrase) {
+  static const char *EN[] = {"Forward", "Backward", "Left", "Right", "STOP", "Faster", "Slower"};
+  static const char *AR[] = {"Fwd-AR", "Back-AR", "Left-AR", "Right-AR", "STOP-AR", "Fast-AR", "Slow-AR"};
+  static const CmdType CMDS[] = {C_FWD, C_BACK, C_LEFT, C_RIGHT, C_STOP, C_FASTER, C_SLOWER};
+  if (id < V_FWD || id > V_SLOWER) return;
+  gVoiceText = (phrase >= N_EN_CMDS) ? AR[id] : EN[id];
+  sendCmd(CMDS[id], SRC_VOICE);
   Serial.printf("[VOICE] command: %s\n", (const char *)gVoiceText);
 }
 
@@ -855,7 +874,7 @@ static void onSrEvent(void *arg, sr_event_t event, int command_id, int phrase_id
       break;
 
     case SR_EVENT_COMMAND:
-      voiceHandle(command_id);
+      voiceHandle(command_id, phrase_id);
       if (command_id == V_STOP) voiceSleep("stop");      // "stop" -> go to sleep
       else                      sr_set_mode(SR_MODE_COMMAND);  // keep listening for more
       break;

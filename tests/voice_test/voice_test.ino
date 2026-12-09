@@ -97,6 +97,20 @@ static const sr_cmd_t srCommands[] = {
   CMD(V_FASTER, "speed up", "SPmD cP"),
   CMD(V_SLOWER, "slower", "SLbk"),
   CMD(V_SLOWER, "slow down", "SLb DtN"),
+  // Arabic (same list as wheelchair_main, written with the English model's sounds)
+  CMD(V_FWD, "amam", "cMnM"),
+  CMD(V_FWD, "la amam", "Ln cMnM"),
+  CMD(V_FWD, "quddam", "KoDnM"),
+  CMD(V_BACK, "wara", "WnRn"),
+  CMD(V_BACK, "la wara", "Ln WnRn"),
+  CMD(V_LEFT, "yasar", "YnSnR"),
+  CMD(V_LEFT, "ala al yasar", "cLn cL YnSnR"),
+  CMD(V_RIGHT, "yameen", "YnMmN"),
+  CMD(V_RIGHT, "ala al yameen", "cLn cL YnMmN"),
+  CMD(V_STOP, "qif", "KgF"),
+  CMD(V_STOP, "waqqif", "WcKgF"),
+  CMD(V_FASTER, "asra", "cSRn"),
+  CMD(V_SLOWER, "abta", "cBTn"),
 };
 static const int N_CMDS = sizeof(srCommands) / sizeof(srCommands[0]);
 
