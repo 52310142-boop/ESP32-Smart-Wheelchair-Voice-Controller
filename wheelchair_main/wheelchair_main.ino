@@ -7,7 +7,8 @@
  *
  * Board settings (Tools menu):
  *   Board: ESP32S3 Dev Module | Flash 16MB | PSRAM: OPI PSRAM
- *   Partition: "ESP SR 16M (3MB APP/6MB SPIFFS/3.9MB MODEL)"   (needed for voice)
+ *   Partition: "ESP SR 16M (3MB APP/7MB SPIFFS/2.9MB MODEL)"   (needed for voice)
+ *   Or skip the IDE: double-click tools\flash.bat (installs tools, compiles, uploads to COM5)
  *   USB CDC On Boot: Enabled
  *
  * Core 0 : motor/safety (prio 5), ultrasonic (4), GPS (2), buzzer (2), TFT+touch UI (1), Wi-Fi web (1),
