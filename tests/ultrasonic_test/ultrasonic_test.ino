@@ -33,7 +33,7 @@ static const int TRIG_PINS[]   = {14, 15, 16, 38, 47, 48};
 #define N_LISTEN (sizeof(LISTEN_PINS) / sizeof(LISTEN_PINS[0]))
 #define N_TRIG   (sizeof(TRIG_PINS) / sizeof(TRIG_PINS[0]))
 
-enum Res { OK, FAR, NO_REPLY, STUCK_HIGH };
+enum Res { US_OK, US_FAR, US_NOREPLY, US_STUCK };
 
 static void ping(int trig) {
   pinMode(trig, OUTPUT);
@@ -48,17 +48,17 @@ static Res measure(int trig, int echo, float &cm, uint32_t &highUs) {
   highUs = 0;
   // ECHO must be LOW before we ping. HIGH for 60 ms = stuck (wrong divider / sensor fault).
   uint32_t t0 = millis();
-  while (digitalRead(echo)) if (millis() - t0 > 60) return STUCK_HIGH;
+  while (digitalRead(echo)) if (millis() - t0 > 60) return US_STUCK;
 
   ping(trig);
   uint32_t s = micros();
-  while (!digitalRead(echo)) if (micros() - s > 30000) return NO_REPLY;   // never rose
+  while (!digitalRead(echo)) if (micros() - s > 30000) return US_NOREPLY;   // never rose
   uint32_t rise = micros();
   while (digitalRead(echo)) if (micros() - rise > 40000) break;
   highUs = micros() - rise;
-  if (highUs > 23200) return FAR;
+  if (highUs > 23200) return US_FAR;
   cm = highUs / 58.0f;
-  return OK;
+  return US_OK;
 }
 
 static void report(const char *name, int trig, int echo) {
@@ -66,10 +66,10 @@ static void report(const char *name, int trig, int echo) {
   Res r = measure(trig, echo, cm, us);
   Serial.printf("%-5s TRIG %2d ECHO %2d : ", name, trig, echo);
   switch (r) {
-    case OK:         Serial.printf("%6.1f cm   (echo %lu us)  OK\n", cm, (unsigned long)us); break;
-    case FAR:        Serial.printf("  far       (echo %lu us)  OK, nothing within 4 m\n", (unsigned long)us); break;
-    case STUCK_HIGH: Serial.println("ECHO STUCK HIGH -> divider wrong (GPIO side to 5V?) or sensor broken"); break;
-    case NO_REPLY:   Serial.println("NO REPLY -> ECHO never went HIGH. Press 'p' then 't' to find the wire"); break;
+    case US_OK:         Serial.printf("%6.1f cm   (echo %lu us)  OK\n", cm, (unsigned long)us); break;
+    case US_FAR:        Serial.printf("  far       (echo %lu us)  OK, nothing within 4 m\n", (unsigned long)us); break;
+    case US_STUCK: Serial.println("ECHO STUCK HIGH -> divider wrong (GPIO side to 5V?) or sensor broken"); break;
+    case US_NOREPLY:   Serial.println("NO REPLY -> ECHO never went HIGH. Press 'p' then 't' to find the wire"); break;
   }
 }
 
@@ -108,7 +108,7 @@ static void trigFinder(int echo) {
     for (int k = 0; k < 5; k++) {
       float cm; uint32_t us;
       Res r = measure(t, echo, cm, us);
-      if (r == OK || r == FAR) ok++;
+      if (r == US_OK || r == US_FAR) ok++;
       delay(70);
     }
     pinMode(t, INPUT);
