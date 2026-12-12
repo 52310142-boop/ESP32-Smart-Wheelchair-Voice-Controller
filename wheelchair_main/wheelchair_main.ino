@@ -21,7 +21,7 @@
  *   silence       -> after ~6 s voice goes back to sleep, BUT only while the chair is stopped:
  *                    while it is moving it keeps listening so "stop" always works without "Hi ESP"
  *
- * Wi-Fi (monitoring only - the app can READ status, it can NEVER drive the chair):
+ * Wi-Fi:
  *   1. Tries to join WIFI_SSID (your phone hotspot or home router) for 15 s.
  *   2. If that fails it makes its own network "Wheelchair-ESP32" (password wheelchair123),
  *      IP 192.168.4.1.
@@ -32,8 +32,26 @@
  *         http://<IP>/status  from the mobile app    -> JSON data
  *   Losing Wi-Fi changes nothing for driving or safety.
  *
+ * Remote drive from the app (same Wi-Fi only, ENABLE_REMOTE 1):
+ *   GET /drive?x=-100..100&y=-100..100&pin=DRIVE_PIN   analog joystick, sent ~10 times a second
+ *   GET /stop   and   GET /estop                       always accepted, no PIN needed
+ *   Safety rules:
+ *   - no joystick message for REMOTE_TIMEOUT_MS  -> chair stops (finger lifted, app closed, Wi-Fi lost)
+ *   - remote speed is capped at REMOTE_MAX_PWM, obstacle blocking works as for every other source
+ *   - E-STOP can be set from the phone, but RESET only on the chair screen or Serial
+ *   - any command on the chair itself (touch, voice, serial) takes over from the phone; the phone
+ *     must lift its finger before it can drive again
+ *   - only one phone drives at a time
+ *
+ * Cloud (Firebase Realtime Database, ENABLE_CLOUD 1) - lets the app see the chair from ANY network:
+ *   - needs internet: join a hotspot / router with internet (the chair's own AP network has none)
+ *   - every CLOUD_PERIOD_MS the chair signs in as FB_EMAIL and writes  chairs/<CHAIR_ID>/status
+ *   - while it has a GPS fix it also adds a point to  chairs/<CHAIR_ID>/history  once a minute
+ *   - cloud is read-only for the app: driving stays local Wi-Fi only
+ *   - stays off until FB_API_KEY and FB_PASSWORD are filled in
+ *
  * Wiring (final):
- *   GPS RX<-18 TX->17 | INMP441 BCLK 4, WS 5, SD 6 (L/R pin tied to GND = Left channel)
+ *   GPS: module TX -> GPIO 18, module RX <- GPIO 17 (if no data, the sketch tries 17/18 swapped) | INMP441 BCLK 4, WS 5, SD 6 (L/R pin tied to GND = Left channel)
  *   US front TRIG 14 ECHO 21 | US rear TRIG 16 ECHO 38 (both ECHO pins via voltage divider)
  *   TFT SCK 12 MOSI 11 CS 10 DC 9 RST 8 LED 3.3V | Touch CLK 12 DIN 11 DO 13 CS 7 (IRQ not connected)
  *   L298N: ENA 1, IN1 2, IN2 42, IN3 41, IN4 40, ENB 39 (ENA/ENB jumpers removed) | Buzzer 47
@@ -54,12 +72,27 @@
 #define US_DEBUG       1     // 1 = print ultrasonic readings to Serial every 0.5 s (for wiring checks)
 #define MIC_SHIFT      4     // mic gain: smaller = LOUDER (4 = x16, tested OK). 5 if it clips a lot
 #define ENABLE_WIFI    1     // 1 = Wi-Fi status web server for the caregiver app
+#define ENABLE_REMOTE  1     // 1 = the app may drive the chair with its joystick (needs ENABLE_WIFI)
+#define ENABLE_CLOUD   1     // 1 = upload status to Firebase (needs ENABLE_WIFI + internet)
 
 // ---- Wi-Fi: put your phone hotspot / router name and password here
 #define WIFI_SSID      "YOUR_WIFI_NAME"
 #define WIFI_PASS      "YOUR_WIFI_PASSWORD"
 #define AP_SSID        "Wheelchair-ESP32"   // own network if WIFI_SSID is not found
 #define AP_PASS        "wheelchair123"      // at least 8 characters
+
+// ---- Remote drive: CHANGE THIS PIN. The app asks for it once. Anyone on the same Wi-Fi who knows it can drive.
+#define DRIVE_PIN      "4826"
+
+// ---- Cloud: Firebase project "smart-wheelchair". Fill in the Web API key and the CHAIR account
+//      password (Authentication > Users). Cloud stays off while these still say PUT-...
+#define FB_API_KEY     "PUT-YOUR-FIREBASE-WEB-API-KEY"
+#define FB_DB_URL      "https://smart-wheelchair-8a9fc-default-rtdb.europe-west1.firebasedatabase.app"
+#define FB_EMAIL       "chair1@wheelchair.app"
+#define FB_PASSWORD    "PUT-THE-CHAIR-PASSWORD-HERE"   // no " or \ characters
+#define CHAIR_ID       "chair1"                        // the app reads chairs/chair1
+#define CLOUD_PERIOD_MS   5000                         // status upload interval
+#define HISTORY_PERIOD_MS 60000                        // location trail interval (only with a GPS fix)
 
 #if ENABLE_VOICE
 #include "ESP_I2S.h"
@@ -68,10 +101,14 @@
 #if ENABLE_WIFI
 #include <WiFi.h>
 #include <WebServer.h>
+#if ENABLE_CLOUD
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#endif
 #endif
 
 // ---------------------------------------------------------------- pins
-#define PIN_GPS_RX   18      // ESP32 RX  <- GPS TX
+#define PIN_GPS_RX   18      // ESP32 RX  <- GPS TX   (swapped automatically if no data arrives)
 #define PIN_GPS_TX   17      // ESP32 TX  -> GPS RX
 #define PIN_I2S_BCLK 4
 #define PIN_I2S_WS   5
@@ -102,7 +139,7 @@
 #define SPEED_DEFAULT         150
 #define TURN_PERCENT          80      // pivot-turn speed as % of current speed
 #define RAMP_STEP             10      // PWM increase per 20 ms (smooth acceleration)
-#define STOP_CM               40.0f   // obstacle threshold
+#define STOP_CM               25.0f   // obstacle threshold
 #define HYST_CM               5.0f    // must be this much farther to clear
 #define DIST_NONE             999.0f
 #define VOICE_MOVE_TIMEOUT_MS 5000    // voice-started motion auto-stops (0 = disabled)
@@ -111,6 +148,11 @@
 #define GPS_BAUD              9600    // NEO-6M default
 #define GPS_STALE_MS          3000    // fix older than this is treated as lost
 #define GPS_ALIVE_MS          3000    // no GPS characters for this long = "NO DATA"
+#define GPS_SWAP_MS           4000    // no data at all on these pins -> try RX/TX swapped
+#define REMOTE_TIMEOUT_MS     400     // no joystick message for this long -> stop (app sends every 100 ms)
+#define REMOTE_MAX_PWM        170     // top speed from the phone (MIN_PWM..255). Keep it low.
+#define JOY_DEADBAND          12      // joystick values below this (out of 100) count as zero
+#define REMOTE_OWNER_MS       1500    // another phone may take over after the driver is quiet this long
 
 // ---------------------------------------------------------------- colours (RGB565)
 #define C_BLACK  0x0000
@@ -125,10 +167,10 @@
 #define C_CYAN   0x07FF
 
 // ---------------------------------------------------------------- types
-enum Motion  : uint8_t { M_STOP, M_FWD, M_BACK, M_LEFT, M_RIGHT };
-enum CmdType : uint8_t { C_FWD, C_BACK, C_LEFT, C_RIGHT, C_STOP, C_ESTOP, C_RESET, C_FASTER, C_SLOWER };
-enum Src     : uint8_t { SRC_VOICE, SRC_TOUCH, SRC_SERIAL };
-struct Cmd { CmdType type; Src src; };
+enum Motion  : uint8_t { M_STOP, M_FWD, M_BACK, M_LEFT, M_RIGHT, M_JOY };
+enum CmdType : uint8_t { C_FWD, C_BACK, C_LEFT, C_RIGHT, C_STOP, C_ESTOP, C_RESET, C_FASTER, C_SLOWER, C_JOY };
+enum Src     : uint8_t { SRC_VOICE, SRC_TOUCH, SRC_SERIAL, SRC_REMOTE };
+struct Cmd { CmdType type; Src src; int8_t x; int8_t y; };   // x/y only used by C_JOY
 
 struct GpsData {
   bool fix = false;        // valid and fresh position
@@ -252,11 +294,19 @@ static int curL = 0, curR = 0, tgtL = 0, tgtR = 0;
 static uint32_t moveStart = 0;
 static Src moveSrc = SRC_TOUCH;
 
+// remote joystick state - only touched inside motorTask
+static int      joyX = 0, joyY = 0;
+static uint32_t lastJoyMs = 0;
+static bool     remoteLatched = false;   // chair-side command took over; phone must release first
+
+volatile int      gGpsRxPin = PIN_GPS_RX;    // GPS pins actually in use (shown on the TFT)
+volatile int      gGpsTxPin = PIN_GPS_TX;
+
 static uint16_t CAL_DATA[8] = {0};   // paste calibration values here, then RUN_TOUCH_CAL 0
 
 // ---------------------------------------------------------------- helpers
-void sendCmd(CmdType t, Src s) {
-  Cmd c = {t, s};
+void sendCmd(CmdType t, Src s, int8_t x = 0, int8_t y = 0) {
+  Cmd c = {t, s, x, y};
   if (t == C_STOP || t == C_ESTOP) xQueueSendToFront(cmdQ, &c, 0);  // stop jumps the queue
   else                             xQueueSendToBack(cmdQ, &c, 0);
 }
@@ -291,6 +341,14 @@ static void hardStop() {            // instant stop, no ramp
   gMotion = M_STOP;
 }
 
+// joystick value (-100..100) -> PWM above the stall zone, capped at REMOTE_MAX_PWM
+static int joyPwm(int v) {
+  v = constrain(v, -100, 100);
+  if (abs(v) < JOY_DEADBAND) return 0;
+  int m = MIN_PWM + (abs(v) * (REMOTE_MAX_PWM - MIN_PWM)) / 100;
+  return v > 0 ? m : -m;
+}
+
 static void computeTargets() {
   int s = gSpeed;
   int t = (s * TURN_PERCENT) / 100;
@@ -300,6 +358,7 @@ static void computeTargets() {
     case M_BACK:  tgtL = -s; tgtR = -s; break;
     case M_LEFT:  tgtL = -t; tgtR =  t; break;
     case M_RIGHT: tgtL =  t; tgtR = -t; break;
+    case M_JOY:   tgtL = joyPwm(joyY + joyX); tgtR = joyPwm(joyY - joyX); break;  // arcade mix
     default:      tgtL = 0;  tgtR = 0;  break;
   }
 }
@@ -324,6 +383,9 @@ static bool blockedToward(Motion m) {
     case M_BACK:  return gRearClose;
     case M_LEFT:
     case M_RIGHT: return gFrontClose || gRearClose;
+    case M_JOY:
+      if (abs(joyY) < JOY_DEADBAND) return gFrontClose || gRearClose;   // pivot: like a turn
+      return joyY > 0 ? gFrontClose : gRearClose;
     default:      return false;
   }
 }
@@ -336,12 +398,32 @@ static void startMove(Motion m, Src s) {
   computeTargets();
 }
 
+static void handleJoy(int x, int y) {
+  if (abs(x) < JOY_DEADBAND && abs(y) < JOY_DEADBAND) {          // finger lifted / centred
+    remoteLatched = false;
+    if (gMotion == M_JOY) hardStop();
+    return;
+  }
+  lastJoyMs = millis();
+  if (remoteLatched || gEstop) return;                           // chair side has priority
+  joyX = x; joyY = y;
+  if (blockedToward(M_JOY)) { if (gMotion == M_JOY) hardStop(); return; }  // alarm already beeps
+  if (gMotion != M_JOY) moveStart = millis();
+  gMotion = M_JOY;
+  moveSrc = SRC_REMOTE;
+  computeTargets();
+}
+
 static void handleCmd(const Cmd &c) {
+  // anything done on the chair itself while the phone is driving takes over from the phone
+  if (c.src != SRC_REMOTE && gMotion == M_JOY) { remoteLatched = true; hardStop(); }
+
   switch (c.type) {
     case C_FWD:   startMove(M_FWD,   c.src); break;
     case C_BACK:  startMove(M_BACK,  c.src); break;
     case C_LEFT:  startMove(M_LEFT,  c.src); break;
     case C_RIGHT: startMove(M_RIGHT, c.src); break;
+    case C_JOY:   handleJoy(c.x, c.y); break;
     case C_STOP:
       hardStop();
       if (c.src == SRC_VOICE) beep(200);
@@ -352,6 +434,7 @@ static void handleCmd(const Cmd &c) {
       hardStop();
       break;
     case C_RESET:
+      if (c.src == SRC_REMOTE) break;   // E-STOP is only cleared at the chair
       // Enforce cooldown so touch bounce cannot immediately clear an E-Stop
       if (gEstop && (millis() - gEstopTime >= ESTOP_COOLDOWN_MS)) {
         gEstop = false;
@@ -378,6 +461,9 @@ static void safetyCheck() {
   if (close && !prevClose && gMotion != M_STOP) hardStop();          // new obstacle: stop whatever we do
   if (gMotion != M_STOP && blockedToward(gMotion)) hardStop();       // never drive toward an obstacle
   prevClose = close;
+
+  // phone went quiet (finger lifted without a release message, app closed, Wi-Fi lost) -> stop
+  if (gMotion == M_JOY && millis() - lastJoyMs > REMOTE_TIMEOUT_MS) hardStop();
 
 #if VOICE_MOVE_TIMEOUT_MS > 0
   if (gMotion != M_STOP && moveSrc == SRC_VOICE && millis() - moveStart > VOICE_MOVE_TIMEOUT_MS) {
@@ -528,14 +614,28 @@ void gpsTask(void *) {
   Serial1.setRxBufferSize(2048);                   // must be set before begin()
   Serial1.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
 
-  uint32_t lastChars = 0, lastDataMs = millis(), lastDbg = 0;
+  uint32_t lastChars = 0, lastDataMs = millis(), lastDbg = 0, pinsSince = millis();
+  bool everData = false;
   for (;;) {
+    // never heard anything on these pins? try RX/TX the other way round (common wiring mix-up)
+    if (!everData && millis() - pinsSince > GPS_SWAP_MS) {
+      int rx = gGpsTxPin, tx = gGpsRxPin;
+      Serial1.end();
+      Serial1.begin(GPS_BAUD, SERIAL_8N1, rx, tx);
+      gGpsRxPin = rx; gGpsTxPin = tx;
+      pinsSince = millis();
+      Serial.printf("[GPS] no data - trying ESP32 RX=%d TX=%d\n", rx, tx);
+    }
+
     int n = 0;
     while (Serial1.available() && n < 256) { gps.encode(Serial1.read()); n++; }
 
     // is the module still talking to us?
     uint32_t chars = gps.charsProcessed();
-    if (chars != lastChars) { lastChars = chars; lastDataMs = millis(); }
+    if (chars != lastChars) {
+      if (!everData) Serial.printf("[GPS] data on ESP32 RX=%d TX=%d\n", (int)gGpsRxPin, (int)gGpsTxPin);
+      lastChars = chars; lastDataMs = millis(); everData = true;
+    }
     bool alive = (millis() - lastDataMs) < GPS_ALIVE_MS;
 
     // a valid AND fresh position (an old fix is treated as lost)
@@ -612,15 +712,16 @@ static void fmtDist(char *out, size_t n, float d, bool fault) {
 }
 
 static void drawTelemetry() {
-  static const char *names[] = {"STOPPED", "FORWARD", "BACKWARD", "TURN LEFT", "TURN RIGHT"};
+  static const char *names[] = {"STOPPED", "FORWARD", "BACKWARD", "TURN LEFT", "TURN RIGHT", "PHONE DRIVE"};
   Motion m = gMotion;
   bool es = gEstop, fc = gFrontClose, rc = gRearClose, sf = gFrontFault || gRearFault;
-  char b[64], f[8], r[8];
+  char b[64], f[8], r[8], obs[24];
+  snprintf(obs, sizeof obs, "OBSTACLE < %dcm", (int)STOP_CM);
 
   const char *st; uint16_t fg = C_WHITE, bg = C_BLACK;
   if (es)            { st = "EMERGENCY STOP"; bg = C_RED; }
   else if (sf)       { st = gFrontFault ? "F-SENSOR ERROR" : "R-SENSOR ERROR"; bg = C_ORANGE; fg = C_BLACK; }
-  else if (fc || rc) { st = (m == M_STOP) ? "OBSTACLE < 40cm" : names[m]; bg = C_ORANGE; fg = C_BLACK; }
+  else if (fc || rc) { st = (m == M_STOP) ? obs : names[m]; bg = C_ORANGE; fg = C_BLACK; }
   else               { st = names[m]; bg = (m == M_STOP) ? C_BLACK : C_DGREEN; fg = (m == M_STOP) ? C_YELLOW : C_WHITE; }
   tft.setFont(&fonts::Font4);                      // title, left part of the top line
   tft.setTextColor(fg, bg);
@@ -669,7 +770,8 @@ static void drawTelemetry() {
   if (xSemaphoreTake(gpsMutex, pdMS_TO_TICKS(20)) == pdTRUE) { g = gGps; xSemaphoreGive(gpsMutex); }
   if (!g.alive) {
     txt(66, &fonts::Font2, C_RED, C_BLACK, "GPS: NO DATA - check wiring");
-    txt(84, &fonts::Font2, C_RED, C_BLACK, "(GPS TX -> GPIO 18, RX -> 17)");
+    snprintf(b, sizeof b, "(trying GPS TX->%d, RX<-%d)", (int)gGpsRxPin, (int)gGpsTxPin);
+    txt(84, &fonts::Font2, C_RED, C_BLACK, b);
   } else if (g.fix) {
     snprintf(b, sizeof b, "Lat: %.6f", g.lat);             txt(66, &fonts::Font2, C_GREEN, C_BLACK, b);
     snprintf(b, sizeof b, "Lon: %.6f  Sat:%u", g.lon, (unsigned)g.sats); txt(84, &fonts::Font2, C_GREEN, C_BLACK, b);
@@ -897,28 +999,28 @@ static void voiceBegin() {
 }
 #endif
 
-// ================================================================ WI-FI STATUS SERVER (read-only)
+// ================================================================ WI-FI SERVER (status + remote drive)
 #if ENABLE_WIFI
 WebServer server(80);
 
 static const char *motionName(Motion m) {
-  static const char *n[] = {"STOPPED", "FORWARD", "BACKWARD", "LEFT", "RIGHT"};
+  static const char *n[] = {"STOPPED", "FORWARD", "BACKWARD", "LEFT", "RIGHT", "REMOTE"};
   return n[m];
 }
 
-// GET /status -> JSON for the mobile app
-static void handleStatus() {
+// status JSON shared by GET /status and the cloud upload; forCloud adds a Firebase server timestamp
+static void buildStatus(char *j, size_t n, bool forCloud) {
   GpsData g;
   if (xSemaphoreTake(gpsMutex, pdMS_TO_TICKS(50)) == pdTRUE) { g = gGps; xSemaphoreGive(gpsMutex); }
   float df = gDistF, dr = gDistR;
-  char j[640];
-  snprintf(j, sizeof j,
+  int len = snprintf(j, n,
     "{\"motion\":\"%s\",\"speed\":%d,\"estop\":%s,"
     "\"front_cm\":%d,\"rear_cm\":%d,\"obstacle_front\":%s,\"obstacle_rear\":%s,"
     "\"front_sensor_ok\":%s,\"rear_sensor_ok\":%s,"
     "\"voice_ok\":%s,\"voice_listening\":%s,\"last_voice\":\"%s\","
     "\"gps_alive\":%s,\"gps_fix\":%s,\"lat\":%.6f,\"lon\":%.6f,\"sats\":%lu,\"kmh\":%.1f,"
     "\"map\":\"https://maps.google.com/?q=%.6f,%.6f\","
+    "\"remote_enabled\":%s,\"local_ip\":\"%s\","
     "\"wifi_rssi\":%d,\"uptime_s\":%lu}",
     motionName(gMotion), (int)gSpeed, gEstop ? "true" : "false",
     df >= 400 ? -1 : (int)df, dr >= 400 ? -1 : (int)dr,
@@ -927,11 +1029,46 @@ static void handleStatus() {
     gVoiceOk ? "true" : "false", gVoiceAwake ? "true" : "false", (const char *)gVoiceText,
     g.alive ? "true" : "false", g.fix ? "true" : "false", g.lat, g.lon, (unsigned long)g.sats, g.kmh,
     g.lat, g.lon,
+    ENABLE_REMOTE ? "true" : "false", gIpText,
     WiFi.getMode() == WIFI_STA ? (int)WiFi.RSSI() : 0, (unsigned long)(millis() / 1000));
+  if (forCloud && len > 0 && (size_t)len + 32 < n)                 // replace the closing } with ,"ts":...}
+    snprintf(j + len - 1, n - len + 1, ",\"ts\":{\".sv\":\"timestamp\"}}");
+}
+
+// GET /status -> JSON for the mobile app
+static void handleStatus() {
+  char j[900];
+  buildStatus(j, sizeof j, false);
   server.sendHeader("Access-Control-Allow-Origin", "*");
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", j);
 }
+
+#if ENABLE_REMOTE
+static IPAddress driverIp;
+static uint32_t  driverMs = 0;
+
+// GET /drive?x=&y=&pin=  -> 200 ok | 403 wrong PIN | 409 another phone is driving
+static void handleDrive() {
+  if (server.arg("pin") != DRIVE_PIN) { server.send(403, "text/plain", "wrong pin"); return; }
+  IPAddress ip = server.client().remoteIP();
+  if (ip != driverIp && millis() - driverMs < REMOTE_OWNER_MS) {
+    server.send(409, "text/plain", "another phone is driving");
+    return;
+  }
+  driverIp = ip;
+  driverMs = millis();
+  int x = constrain(server.arg("x").toInt(), -100, 100);
+  int y = constrain(server.arg("y").toInt(), -100, 100);
+  sendCmd(C_JOY, SRC_REMOTE, (int8_t)x, (int8_t)y);
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.send(200, "text/plain", "ok");
+}
+
+// stopping must always work, so no PIN and no owner check
+static void handleStop()  { sendCmd(C_STOP,  SRC_REMOTE); server.sendHeader("Access-Control-Allow-Origin", "*"); server.send(200, "text/plain", "ok"); }
+static void handleEstop() { sendCmd(C_ESTOP, SRC_REMOTE); server.sendHeader("Access-Control-Allow-Origin", "*"); server.send(200, "text/plain", "ok"); }
+#endif
 
 // GET / -> small live page to check everything from the phone browser
 static const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1">
@@ -979,6 +1116,11 @@ void netTask(void *) {
 
   server.on("/", handleRoot);
   server.on("/status", handleStatus);
+#if ENABLE_REMOTE
+  server.on("/drive", handleDrive);
+  server.on("/stop", handleStop);
+  server.on("/estop", handleEstop);
+#endif
   server.onNotFound([]() { server.send(404, "text/plain", "use / or /status"); });
   server.begin();
 
@@ -994,6 +1136,119 @@ void netTask(void *) {
     vTaskDelay(pdMS_TO_TICKS(5));
   }
 }
+
+// ================================================================ CLOUD UPLOAD (Firebase, write-only)
+#if ENABLE_CLOUD
+// Google roots behind identitytoolkit.googleapis.com and *.firebasedatabase.app (RSA and ECC chains)
+static const char GOOGLE_ROOTS[] PROGMEM = R"PEM(
+-----BEGIN CERTIFICATE-----
+MIIFVzCCAz+gAwIBAgINAgPlk28xsBNJiGuiFzANBgkqhkiG9w0BAQwFADBHMQswCQYDVQQGEwJV
+UzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3Qg
+UjEwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAwWjBHMQswCQYDVQQGEwJVUzEiMCAGA1UE
+ChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjEwggIiMA0G
+CSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC2EQKLHuOhd5s73L+UPreVp0A8of2C+X0yBoJx9vaM
+f/vo27xqLpeXo4xL+Sv2sfnOhB2x+cWX3u+58qPpvBKJXqeqUqv4IyfLpLGcY9vXmX7wCl7raKb0
+xlpHDU0QM+NOsROjyBhsS+z8CZDfnWQpJSMHobTSPS5g4M/SCYe7zUjwTcLCeoiKu7rPWRnWr4+w
+B7CeMfGCwcDfLqZtbBkOtdh+JhpFAz2weaSUKK0PfyblqAj+lug8aJRT7oM6iCsVlgmy4HqMLnXW
+nOunVmSPlk9orj2XwoSPwLxAwAtcvfaHszVsrBhQf4TgTM2S0yDpM7xSma8ytSmzJSq0SPly4cpk
+9+aCEI3oncKKiPo4Zor8Y/kB+Xj9e1x3+naH+uzfsQ55lVe0vSbv1gHR6xYKu44LtcXFilWr06zq
+kUspzBmkMiVOKvFlRNACzqrOSbTqn3yDsEB750Orp2yjj32JgfpMpf/VjsPOS+C12LOORc92wO1A
+K/1TD7Cn1TsNsYqiA94xrcx36m97PtbfkSIS5r762DL8EGMUUXLeXdYWk70paDPvOmbsB4om3xPX
+V2V4J95eSRQAogB/mqghtqmxlbCluQ0WEdrHbEg8QOB+DVrNVjzRlwW5y0vtOUucxD/SVRNuJLDW
+cfr0wbrM7Rv1/oFB2ACYPTrIrnqYNxgFlQIDAQABo0IwQDAOBgNVHQ8BAf8EBAMCAYYwDwYDVR0T
+AQH/BAUwAwEB/zAdBgNVHQ4EFgQU5K8rJnEaK0gnhS9SZizv8IkTcT4wDQYJKoZIhvcNAQEMBQAD
+ggIBAJ+qQibbC5u+/x6Wki4+omVKapi6Ist9wTrYggoGxval3sBOh2Z5ofmmWJyq+bXmYOfg6LEe
+QkEzCzc9zolwFcq1JKjPa7XSQCGYzyI0zzvFIoTgxQ6KfF2I5DUkzps+GlQebtuyh6f88/qBVRRi
+ClmpIgUxPoLW7ttXNLwzldMXG+gnoot7TiYaelpkttGsN/H9oPM47HLwEXWdyzRSjeZ2axfG34ar
+J45JK3VmgRAhpuo+9K4l/3wV3s6MJT/KYnAK9y8JZgfIPxz88NtFMN9iiMG1D53Dn0reWVlHxYci
+NuaCp+0KueIHoI17eko8cdLiA6EfMgfdG+RCzgwARWGAtQsgWSl4vflVy2PFPEz0tv/bal8xa5me
+LMFrUKTX5hgUvYU/Z6tGn6D/Qqc6f1zLXbBwHSs09dR2CQzreExZBfMzQsNhFRAbd03OIozUhfJF
+fbdT6u9AWpQKXCBfTkBdYiJ23//OYb2MI3jSNwLgjt7RETeJ9r/tSQdirpLsQBqvFAnZ0E6yove+
+7u7Y/9waLd64NnHi/Hm3lCXRSHNboTXns5lndcEZOitHTtNCjv0xyBZm2tIMPNuzjsmhDYAPexZ3
+FL//2wmUspO8IFgV6dtxQ/PeEMMA3KgqlbbC1j+Qa3bbbP6MvPJwNQzcmRk13NfIRmPVNnGuV/u3
+gm3c
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIB3DCCAYOgAwIBAgINAgPlfvU/k/2lCSGypjAKBggqhkjOPQQDAjBQMSQwIgYDVQQLExtHbG9i
+YWxTaWduIEVDQyBSb290IENBIC0gUjQxEzARBgNVBAoTCkdsb2JhbFNpZ24xEzARBgNVBAMTCkds
+b2JhbFNpZ24wHhcNMTIxMTEzMDAwMDAwWhcNMzgwMTE5MDMxNDA3WjBQMSQwIgYDVQQLExtHbG9i
+YWxTaWduIEVDQyBSb290IENBIC0gUjQxEzARBgNVBAoTCkdsb2JhbFNpZ24xEzARBgNVBAMTCkds
+b2JhbFNpZ24wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS4xnnTj2wlDp8uORkcA6SumuU5BwkW
+ymOxuYb4ilfBV85C+nOh92VC/x7BALJucw7/xyHlGKSq2XE/qNS5zowdo0IwQDAOBgNVHQ8BAf8E
+BAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUVLB7rUW44kB/+wpu+74zyTyjhNUwCgYI
+KoZIzj0EAwIDRwAwRAIgIk90crlgr/HmnKAWBVBfw147bmF0774BxL4YSFlhgjICICadVGNA3jdg
+UM/I2O2dgq43mLyjj0xMqTQrbO/7lZsm
+-----END CERTIFICATE-----
+)PEM";
+
+static String   fbToken;
+static uint32_t fbTokenMs = 0;
+
+// cloud stays off until the placeholders are replaced
+static bool cloudConfigured() {
+  return strncmp(FB_API_KEY, "PUT-", 4) != 0 && strncmp(FB_PASSWORD, "PUT-", 4) != 0;
+}
+
+static int httpsSend(const char *method, const String &url, const char *body, String &resp) {
+  WiFiClientSecure tls;
+  tls.setCACert(GOOGLE_ROOTS);
+  HTTPClient http;
+  http.setTimeout(8000);
+  if (!http.begin(tls, url)) return -1;
+  http.addHeader("Content-Type", "application/json");
+  int code = http.sendRequest(method, (uint8_t *)body, strlen(body));
+  resp = code > 0 ? http.getString() : "";
+  http.end();
+  return code;
+}
+
+// Firebase Auth REST sign-in -> ID token (valid 1 h, renewed after 50 min)
+static bool fbSignIn() {
+  String body = String("{\"email\":\"") + FB_EMAIL + "\",\"password\":\"" + FB_PASSWORD + "\",\"returnSecureToken\":true}";
+  String resp;
+  int code = httpsSend("POST", String("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=") + FB_API_KEY,
+                       body.c_str(), resp);
+  int k = resp.indexOf("\"idToken\"");
+  if (code != 200 || k < 0) {
+    Serial.printf("[CLOUD] sign-in failed (%d) - check FB_EMAIL / FB_PASSWORD and that Email/Password is enabled\n", code);
+    return false;
+  }
+  int a = resp.indexOf('"', resp.indexOf(':', k) + 1) + 1;
+  fbToken = resp.substring(a, resp.indexOf('"', a));
+  fbTokenMs = millis();
+  Serial.println("[CLOUD] signed in");
+  return true;
+}
+
+void cloudTask(void *) {
+  static char j[900];
+  const String base = String(FB_DB_URL) + "/chairs/" CHAIR_ID;
+  uint32_t lastHist = 0;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(CLOUD_PERIOD_MS));
+    if (WiFi.getMode() != WIFI_STA || WiFi.status() != WL_CONNECTED) continue;   // own AP network has no internet
+    if (fbToken.isEmpty() || millis() - fbTokenMs > 50UL * 60 * 1000) {
+      if (!fbSignIn()) { vTaskDelay(pdMS_TO_TICKS(30000)); continue; }      // do not hammer a wrong password
+    }
+
+    buildStatus(j, sizeof j, true);
+    String resp;
+    int code = httpsSend("PUT", base + "/status.json?auth=" + fbToken, j, resp);
+    if (code == 401) { fbToken = ""; continue; }                            // expired or revoked -> sign in again
+    if (code != 200) { Serial.printf("[CLOUD] upload failed (%d) %s\n", code, resp.c_str()); continue; }
+
+    GpsData g;
+    if (xSemaphoreTake(gpsMutex, pdMS_TO_TICKS(50)) == pdTRUE) { g = gGps; xSemaphoreGive(gpsMutex); }
+    if (g.fix && millis() - lastHist >= HISTORY_PERIOD_MS) {
+      // history grows ~90 KB per driving day with no cleanup; prune it in the console if it matters
+      lastHist = millis();
+      char h[96];
+      snprintf(h, sizeof h, "{\"lat\":%.6f,\"lon\":%.6f,\"ts\":{\".sv\":\"timestamp\"}}", g.lat, g.lon);
+      httpsSend("POST", base + "/history.json?auth=" + fbToken, h, resp);
+    }
+  }
+}
+#endif
 #endif
 
 // ================================================================ SETUP / LOOP
@@ -1036,6 +1291,11 @@ void setup() {
 
 #if ENABLE_WIFI
   xTaskCreatePinnedToCore(netTask,        "net",    6144, NULL, 1, NULL, 0);
+#if ENABLE_CLOUD
+  // core 1, lowest priority: slow HTTPS never delays the motor / safety tasks on core 0
+  if (cloudConfigured()) xTaskCreatePinnedToCore(cloudTask, "cloud", 12288, NULL, 1, NULL, 1);
+  else Serial.println("[CLOUD] off - fill in FB_API_KEY and FB_PASSWORD to enable it");
+#endif
 #endif
 
   // 5) Voice (the library creates its own tasks)
