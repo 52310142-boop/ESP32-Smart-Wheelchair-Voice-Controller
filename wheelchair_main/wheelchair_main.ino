@@ -59,6 +59,8 @@
 
 #include <Arduino.h>
 #include <esp_task_wdt.h>
+// boot progress: printed and flushed at once, so the last line shows where a crash happens
+#define BOOT_STEP(msg) do { Serial.printf("[BOOT] %s\n", msg); Serial.flush(); delay(20); } while (0)
 #include <TinyGPSPlus.h>
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
@@ -826,7 +828,9 @@ static void pollTouch() {
 }
 
 void uiTask(void *) {
+  BOOT_STEP("display init...");
   tft.init();                                     // display and touch both live in this task
+  BOOT_STEP("display ok");
   tft.setRotation(1);                             // landscape 320x240
   tft.fillScreen(C_BLACK);
 #if RUN_TOUCH_CAL
@@ -1257,6 +1261,13 @@ void setup() {
   const int outs[] = {PIN_ENA, PIN_ENB, PIN_IN1, PIN_IN2, PIN_IN3, PIN_IN4};
   for (int p : outs) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
   Serial.begin(115200);
+  delay(300);
+  static const char *rr[] = {"unknown", "power-on", "external pin", "software", "CRASH (panic)", "interrupt watchdog",
+                             "task watchdog", "other watchdog", "deep sleep", "brownout (power dip!)", "SDIO", "USB", "JTAG"};
+  int why = (int)esp_reset_reason();
+  Serial.printf("\n[BOOT] start, last reset: %s (%d)  PSRAM: %s %u KB\n",
+                why < 13 ? rr[why] : "?", why, psramFound() ? "yes" : "NO", (unsigned)(ESP.getPsramSize() / 1024));
+  BOOT_STEP("motors off");
 
   ledcAttach(PIN_ENA, PWM_FREQ, 8);
   ledcAttach(PIN_ENB, PWM_FREQ, 8);
@@ -1272,6 +1283,7 @@ void setup() {
   digitalWrite(PIN_BUZZER, LOW);
 #endif
 
+  BOOT_STEP("buzzer ok");
   // 3) Ultrasonics
   pinMode(PIN_F_TRIG, OUTPUT); digitalWrite(PIN_F_TRIG, LOW);
   pinMode(PIN_R_TRIG, OUTPUT); digitalWrite(PIN_R_TRIG, LOW);
@@ -1280,6 +1292,7 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(PIN_F_ECHO), isrFront, CHANGE);
   attachInterrupt(digitalPinToInterrupt(PIN_R_ECHO), isrRear, CHANGE);
 
+  BOOT_STEP("ultrasonic pins ok");
   // 4) RTOS objects and Core 0 tasks
   cmdQ = xQueueCreate(16, sizeof(Cmd));
   gpsMutex = xSemaphoreCreateMutex();
@@ -1288,6 +1301,7 @@ void setup() {
   xTaskCreatePinnedToCore(gpsTask,        "gps",    4096, NULL, 2, NULL, 0);
   xTaskCreatePinnedToCore(buzzerTask,     "buzzer", 2048, NULL, 2, NULL, 0);
   xTaskCreatePinnedToCore(uiTask,         "ui",     8192, NULL, 1, NULL, 0);
+  BOOT_STEP("motor/ultrasonic/gps/buzzer/ui tasks started");
 
 #if ENABLE_WIFI
   xTaskCreatePinnedToCore(netTask,        "net",    6144, NULL, 1, NULL, 0);
@@ -1298,10 +1312,13 @@ void setup() {
 #endif
 #endif
 
+  BOOT_STEP("wifi task started");
   // 5) Voice (the library creates its own tasks)
 #if ENABLE_VOICE
+  BOOT_STEP("starting voice (if it crashes right after this: set ENABLE_VOICE 0 and check PSRAM/partition)");
   voiceBegin();
 #endif
+  BOOT_STEP("setup done");
   Serial.println("Ready. Serial test keys: f b l r s + - e c  (fwd back left right stop faster slower estop reset)");
 }
 
